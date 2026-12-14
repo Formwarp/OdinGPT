@@ -652,14 +652,46 @@ tape_matvec :: proc(
 			loc,
 		)
 	}
-	out := tensor_init(T, {m}, allocator)
-	for i in 0 ..< m {
-		s: T = 0
-		for j in 0 ..< k {
-			s += a.data.data[i * k + j] * x.data.data[j]
-		}
-		out.data.data[i] = s
+
+	when ODIN_ARCH == .arm64 {
+		LANES :: 4 // NEON
+	} else {
+		LANES :: 8 // AVX2
 	}
+
+	out := tensor_init(T, {m}, allocator)
+
+	a_s0 := a.data.strides[0]
+	a_s1 := a.data.strides[1]
+	x_s0 := x.data.strides[0]
+	n_full := k / LANES
+
+	if a_s1 == 1 && x_s0 == 1 {
+		for i in 0 ..< m {
+			a_row := i * a_s0
+			acc: #simd[LANES]T = T(0)
+			for c in 0 ..< n_full {
+				j := c * LANES
+				a_ptr: ^#simd[LANES]T = (^#simd[LANES]T)(&a.data.data[a_row + j])
+				x_ptr: ^#simd[LANES]T = (^#simd[LANES]T)(&x.data.data[j])
+				acc += intrinsics.unaligned_load(a_ptr) * intrinsics.unaligned_load(x_ptr)
+			}
+			total := intrinsics.simd_reduce_add_ordered(acc)
+			for j in n_full * LANES ..< k {
+				total += a.data.data[a_row + j] * x.data.data[j]
+			}
+			out.data.data[i] = total
+		}
+	} else {
+		for i in 0 ..< m {
+			s: T = 0
+			for j in 0 ..< k {
+				s += a.data.data[i * a_s0 + j * a_s1] * x.data.data[j * x_s0]
+			}
+			out.data.data[i] = s
+		}
+	}
+
 	append(
 		&tape.ops,
 		Op(T) {
