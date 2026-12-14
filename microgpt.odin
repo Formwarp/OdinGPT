@@ -18,6 +18,7 @@ import "core:prof/spall"
 import "core:slice"
 import "core:strings"
 import "core:sync"
+import si "core:sys/info"
 import nd "ndarray"
 
 PROF :: #config(PROF, false)
@@ -103,6 +104,34 @@ main :: proc() {
 
 	context.logger = log.create_console_logger(opt = {.Level}, allocator = context.allocator)
 	context.assertion_failure_proc = clean_assertion_failure_proc
+
+	fmt.printfln("Odin:      %v", ODIN_VERSION)
+	if version, version_ok := si.os_version(context.allocator); version_ok {
+		defer si.destroy_os_version(version, context.allocator)
+		fmt.printfln("OS (full): %v", version.full)
+		fmt.printfln("OS (rel):  %v", version.release)
+		fmt.printfln("OS:        %v", version.os)
+		fmt.printfln("Kernel:    %v", version.kernel)
+	}
+	fmt.printfln("CPU:       %v", si.cpu_name())
+	fmt.printfln("           %v", si.cpu_features())
+	if physical, logical, cores_ok := si.cpu_core_count(); cores_ok {
+		fmt.printfln("CPU cores: %vc/%vt", physical, logical)
+	}
+
+	if total_ram, free_ram, total_swap, free_swap, ram_ok := si.ram_stats(); ram_ok {
+		fmt.printfln("RAM:       %#.1M/%#.1M", free_ram, total_ram)
+		fmt.printfln("SWAP:      %#.1M/%#.1M", free_swap, total_swap)
+	}
+
+	it: si.GPU_Iterator
+	for gpu, i in si.iterate_gpus(&it) {
+		fmt.printfln("%d:", i)
+		fmt.printfln("\tVendor: %v", gpu.vendor)
+		fmt.printfln("\tModel:  %v", gpu.model)
+		fmt.printfln("\tVRAM:   %#.1M", gpu.vram)
+		fmt.printfln("\tDriver: %v", gpu.driver)
+	}
 
 	docs, uchars, ok := parse_data_file(DATA_FILE, "\n", arena_alloc)
 	log.assertf(ok, "Error parsing file: %v\n", DATA_FILE)
