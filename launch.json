@@ -1,0 +1,6 @@
+{
+    "type": "lldb-dap",
+    "request": "launch",
+    "name": "Debug",
+    "program": "odinGPT2"
+}
