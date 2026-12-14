@@ -2,6 +2,8 @@
 
 package main
 
+import ag "autograd"
+import autograd "autograd"
 import "base:intrinsics"
 import "base:runtime"
 import "core:debug/trace"
@@ -20,13 +22,13 @@ DATA_FILE :: "names.txt"
 TRAINING_STEPS :: 10000
 MAX_SENTENCE_LENGTH :: 16
 N_EMBED :: 16
-LEARNING_RATE :: 1.0
+LEARNING_RATE :: 0.1
 TEMPERATURE :: 0.5
 
 State_Dict :: struct($T: typeid) {
-	wte:     nd.ArrayND(T, 2),
-	mlp_fc1: nd.ArrayND(T, 2),
-	mlp_fc2: nd.ArrayND(T, 2),
+	wte:     ag.Tensor(T, 2),
+	mlp_fc1: ag.Tensor(T, 2),
+	mlp_fc2: ag.Tensor(T, 2),
 }
 
 
@@ -50,15 +52,25 @@ main :: proc() {
 	vocab_size := len(uchars) + 1
 
 	state_dict := State_Dict(f32) {
-		wte     = gen_matrix(vocab_size, N_EMBED, f32, arena_alloc),
-		mlp_fc1 = gen_matrix(4 * N_EMBED, N_EMBED, f32, arena_alloc),
-		mlp_fc2 = gen_matrix(vocab_size, 4 * N_EMBED, f32, arena_alloc),
+		wte     = gen_tensor(vocab_size, N_EMBED, f32, arena_alloc),
+		mlp_fc1 = gen_tensor(4 * N_EMBED, N_EMBED, f32, arena_alloc),
+		mlp_fc2 = gen_tensor(vocab_size, 4 * N_EMBED, f32, arena_alloc),
 	}
 
 	train(docs, uchars, BOS, &state_dict, TRAINING_STEPS, arena_alloc)
-	for _ in 0 ..< 100 {
-		out := generate(uchars, BOS, state_dict, MAX_SENTENCE_LENGTH, TEMPERATURE, arena_alloc)
-		fmt.printf("%v\n", out)
+
+	log.infof("\n\n#### Start of Inference ####\n\n")
+	for sample_idx in 0 ..< 20 {
+		sample := generate(
+			uchars,
+			BOS,
+			&state_dict,
+			MAX_SENTENCE_LENGTH,
+			f32(0.8),
+			context.allocator,
+		)
+		defer delete(sample, context.allocator)
+		fmt.printf("%v\n", sample)
 	}
 
 }
@@ -66,29 +78,29 @@ main :: proc() {
 generate :: proc(
 	uchars: []u8,
 	BOS: int,
-	state_dict: State_Dict($T),
+	state_dict: ^State_Dict($T),
 	max_len: int,
 	temperature: T,
 	allocator := context.allocator,
 ) -> string where intrinsics.type_is_float(T) {
-	vocab_size := state_dict.mlp_fc2.shape[0]
+	vocab_size := state_dict.mlp_fc2.data.shape[0]
 	assert(max_len <= MAX_SENTENCE_LENGTH, "generate: max_len exceeds MAX_SENTENCE_LENGTH")
 
 	logits := nd.init(T, {vocab_size}, context.temp_allocator)
-
 	token_id := BOS
 	sample: [MAX_SENTENCE_LENGTH]u8
 
 	for i in 0 ..< max_len {
-		// logits = mlp(token_id)
 		mlp_into(token_id, state_dict, logits, context.temp_allocator)
 
-		for j in 0 ..< vocab_size {
-			logits.data[j] /= temperature
+		// Temperature scaling (only skip if exactly 1).
+		if temperature != T(1) {
+			for j in 0 ..< vocab_size {
+				logits.data[j] /= temperature
+			}
 		}
 
-		softmax_in_place(logits)
-
+		nd.softmax_in_place(logits)
 		token_id = weighted_choice(logits.data)
 
 		if token_id == BOS {
@@ -107,36 +119,48 @@ train :: proc(
 	n_steps: int,
 	allocator := context.allocator,
 ) where intrinsics.type_is_float(T) {
-	vocab_size := state_dict.wte.shape[0]
-	embed_size := state_dict.wte.shape[1]
-	hidden_size := state_dict.mlp_fc1.shape[0]
-	n_params := num_params(state_dict^)
-
-	scratch := make_scratch(T, vocab_size, hidden_size, embed_size, allocator)
-	defer destroy_scratch(&scratch, allocator)
-
-	grad_a := make([]T, n_params, allocator)
-	defer delete(grad_a, allocator)
+	tape: autograd.Tape(T)
+	autograd.tape_init(&tape, allocator)
+	defer autograd.tape_destroy(&tape, allocator)
 
 	for step in 0 ..< n_steps {
 		free_all(context.temp_allocator)
 
+		autograd.tensor_zero_grad(&state_dict.wte)
+		autograd.tensor_zero_grad(&state_dict.mlp_fc1)
+		autograd.tensor_zero_grad(&state_dict.mlp_fc2)
+
 		tokens := tokenize(docs[step % len(docs)], uchars, BOS, context.temp_allocator)
 		n := len(tokens) - 1
+		inv_n := T(1) / T(n)
 
-		loss_a := analytic_gradient_into(state_dict, tokens, n, &scratch, grad_a)
+		loss_total: T = 0
+		for pos in 0 ..< n {
+			token_id := tokens[pos]
+			target_id := tokens[pos + 1]
 
-		// Linear LR decay
+			x := autograd.tensor_slice_outer(state_dict.wte, {token_id}) // grad → wte.grad[token_id]
+			h_pre := autograd.tape_matvec(state_dict.mlp_fc1, x, &tape, context.temp_allocator)
+			h := autograd.tape_relu(h_pre, &tape, context.temp_allocator)
+			logits := autograd.tape_matvec(state_dict.mlp_fc2, h, &tape, context.temp_allocator)
+			probs := autograd.tape_softmax(logits, &tape, context.temp_allocator)
+			loss_t := autograd.tape_cross_entropy(probs, target_id, &tape, context.temp_allocator)
+
+			autograd.tape_backward(&tape, &loss_t, inv_n)
+			autograd.tape_clear(&tape)
+
+			loss_total += loss_t.data.data[0]
+		}
+
+		loss_avg := loss_total * inv_n
+
 		lr_t := T(LEARNING_RATE) * (1 - T(step) / T(n_steps))
+		autograd.sgd_step(&state_dict.wte, lr_t)
+		autograd.sgd_step(&state_dict.mlp_fc1, lr_t)
+		autograd.sgd_step(&state_dict.mlp_fc2, lr_t)
 
-		// SGD: consume grad_a in the same order it was filled.
-		offset := 0
-		sgd_update_mat(state_dict.wte, grad_a, &offset, lr_t)
-		sgd_update_mat(state_dict.mlp_fc1, grad_a, &offset, lr_t)
-		sgd_update_mat(state_dict.mlp_fc2, grad_a, &offset, lr_t)
-
-		if step % 200 == 0 {
-			log.infof("step: %v / %v | loss %.4f", step, n_steps, loss_a)
+		if step % 100 == 0 {
+			log.infof("step: %v / %v | loss %.4f", step, n_steps, loss_avg)
 		}
 	}
 }
@@ -173,64 +197,14 @@ linear_into :: proc(
 }
 
 
-softmax_into :: proc(
-	logits: nd.ArrayND($T, 1),
-	out: nd.ArrayND(T, 1),
-	loc := #caller_location,
-) where intrinsics.type_is_float(T) {
-
-	n := logits.shape[0]
-	if out.shape[0] != n {
-		panic(
-			fmt.tprintf(
-				"ndarray.softmax: shape mismatch: logits.shape = %v, out.shape = %v",
-				logits.shape,
-				out.shape,
-			),
-			loc,
-		)
-	}
-	if n == 0 {
-		panic("ndarray.softmax: empty logits", loc)
-	}
-
-	m := nd.max(logits)
-
-	total: T = 0
-	for i in 0 ..< n {
-		e := math.exp(logits.data[i] - m)
-		out.data[i] = e
-		total += e
-	}
-
-	for i in 0 ..< n {
-		out.data[i] /= total
-	}
-}
-
-softmax_in_place :: proc(logits: nd.ArrayND($T, 1)) {
-	softmax_into(logits, logits)
-
-}
-
-softmax :: proc(
-	logits: nd.ArrayND($T, 1),
-	allocator := context.allocator,
-) -> nd.ArrayND(T, 1) where intrinsics.type_is_float(T) {
-	out := init(T, logits.shape, allocator)
-	softmax_into(logits, out)
-	return out
-}
 mlp_into :: proc(
 	token_id: int,
-	state_dict: State_Dict($T),
+	state_dict: ^State_Dict($T),
 	out: nd.ArrayND(T, 1),
 	allocator := context.allocator,
 ) where intrinsics.type_is_float(T) {
-
-	token_arr := nd.slice_outer(state_dict.wte, {token_id})
-
-	x := linear(token_arr, state_dict.mlp_fc1, allocator)
+	token_arr := nd.slice_outer(state_dict.wte.data, {token_id})
+	x := linear(token_arr, state_dict.mlp_fc1.data, allocator)
 	defer nd.destroy(&x, allocator)
 
 	for i in 0 ..< x.shape[0] {
@@ -238,7 +212,7 @@ mlp_into :: proc(
 		nd.set(&x, {i}, math.max(v, T(0)))
 	}
 
-	linear_into(x, state_dict.mlp_fc2, out)
+	linear_into(x, state_dict.mlp_fc2.data, out)
 }
 
 forward :: proc(
@@ -264,7 +238,7 @@ forward :: proc(
 		target_id := tokens[pos + 1]
 
 		mlp_into(token_id, state_dict, logits, allocator)
-		softmax_in_place(logits) // logits → probs, no extra allocation
+		nd.softmax_in_place(logits) // logits → probs, no extra allocation
 		losses[pos] = -math.ln(logits.data[target_id])
 	}
 
@@ -300,7 +274,7 @@ forward_scratch :: proc(
 
 		// logits = fc2 @ h, softmax in place → probs
 		linear_into(scratch.x, state_dict.mlp_fc2, scratch.logits, loc)
-		softmax_in_place(scratch.logits)
+		nd.softmax_in_place(scratch.logits)
 
 		total += -math.ln(scratch.logits.data[target_id])
 	}
@@ -442,7 +416,7 @@ analytic_gradient_into :: proc(
 			scratch.x.data[i * scratch.x.strides[0]] = math.max(v, T(0))
 		}
 		linear_into(scratch.x, state_dict.mlp_fc2, scratch.logits, loc)
-		softmax_in_place(scratch.logits)
+		nd.softmax_in_place(scratch.logits)
 
 		total_loss += -math.ln(scratch.logits.data[target_id])
 
@@ -542,6 +516,20 @@ gen_matrix :: proc(
 	return mtx
 }
 
+gen_tensor :: proc(
+	n_out, n_in: int,
+	$T: typeid,
+	allocator := context.allocator,
+) -> autograd.Tensor(T, 2) where intrinsics.type_is_float(T) {
+	t := autograd.tensor_init(T, {n_out, n_in}, allocator)
+	for i in 0 ..< n_out {
+		for j in 0 ..< n_in {
+			t.data.data[i * n_in + j] = rand_gauss(T(0), T(0.08))
+		}
+	}
+	return t
+}
+
 parse_data_file :: proc(
 	filepath: string,
 	sep: string,
@@ -599,20 +587,17 @@ parse_data_file :: proc(
 
 weighted_choice :: proc(weights: []$T) -> int where intrinsics.type_is_float(T) {
 	assert(len(weights) > 0, "weighted_choice: empty weights")
-
-	total: f32 = 0
+	total: T = 0
 	for w in weights do total += w
 	assert(total > 0, "weighted_choice: all weights are zero")
 
-	target := rand.float32() * total // uniform in [0, total)
-	acc: f32 = 0
+	target := T(rand.float64()) * total
+	acc: T = 0
 	for w, i in weights {
 		acc += w
-		if target < acc {
-			return i
-		}
+		if target < acc do return i
 	}
-	return len(weights) - 1 // only reachable through floating-point rounding
+	return len(weights) - 1
 }
 
 rand_gauss_f16 :: proc(mean, stddev: f16) -> f16 {

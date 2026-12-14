@@ -1,0 +1,712 @@
+package autograd
+
+import nd "../ndarray"
+import "base:intrinsics"
+import "base:runtime"
+import "core:fmt"
+import "core:math"
+
+
+Tensor :: struct($T: typeid, $N: int) {
+	data: nd.ArrayND(T, N),
+	grad: nd.ArrayND(T, N),
+}
+
+tensor_init :: proc($T: typeid, shape: [$N]int, allocator := context.allocator) -> Tensor(T, N) {
+	return Tensor(T, N){data = nd.init(T, shape, allocator), grad = nd.init(T, shape, allocator)}
+}
+
+// Wrap an existing ArrayND: data is borrowed (no copy), grad is fresh.
+tensor_from_data :: proc(
+	data: nd.ArrayND($T, $N),
+	allocator := context.allocator,
+) -> Tensor(T, N) {
+	return Tensor(T, N){data = data, grad = nd.init(T, data.shape, allocator)}
+}
+
+tensor_slice_outer :: proc(
+	t: Tensor($T, $N),
+	indices: [$K]int,
+	loc := #caller_location,
+) -> Tensor(T, N - K) where K <
+	N {
+	return Tensor(T, N - K) {
+		data = nd.slice_outer(t.data, indices, loc),
+		grad = nd.slice_outer(t.grad, indices, loc),
+	}
+}
+
+tensor_destroy :: proc(t: ^Tensor($T, $N), allocator := context.allocator) {
+	nd.destroy(&t.data, allocator)
+	nd.destroy(&t.grad, allocator)
+	t^ = {}
+}
+
+tensor_zero_grad :: proc(t: ^Tensor($T, $N)) {
+	for i in 0 ..< len(t.grad.data) {
+		t.grad.data[i] = 0
+	}
+}
+
+
+Op :: struct($T: typeid) {
+	backward:  proc(op: ^Op(T)),
+	out_data:  []T,
+	out_grad:  []T,
+	a_data:    []T, // always present
+	a_grad:    []T,
+	b_data:    []T, // only for binary ops
+	b_grad:    []T,
+
+	// meaning depends on op
+	m, k, l:   int,
+	scalar:    T,
+	target_id: int,
+}
+
+Tape :: struct($T: typeid) {
+	ops: [dynamic]Op(T),
+}
+
+tape_init :: proc(tape: ^Tape($T), allocator := context.allocator) {
+	tape.ops = make([dynamic]Op(T), 0, 64, allocator)
+}
+
+tape_clear :: proc(tape: ^Tape($T)) {
+	clear(&tape.ops)
+}
+
+tape_destroy :: proc(tape: ^Tape($T), allocator := context.allocator) {
+	runtime.delete_dynamic_array(tape.ops)
+	tape^ = {}
+}
+
+tape_backward :: proc(tape: ^Tape($T), root: ^Tensor(T, 1), seed: T = 1, loc := #caller_location) {
+	assert(len(root.grad.data) == 1, "tape_backward: root must be scalar", loc)
+	root.grad.data[0] = seed
+	for i := len(tape.ops) - 1; i >= 0; i -= 1 {
+		tape.ops[i].backward(&tape.ops[i])
+	}
+}
+
+// ============================================================================
+// Element-wise ops (Value-class primitives)
+// ============================================================================
+
+tape_add :: proc(
+	a, b: Tensor($T, $N),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = a.data.data[i] + b.data.data[i]
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = add_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			b_data = b.data.data,
+			b_grad = b.grad.data,
+		},
+	)
+	return out
+}
+
+add_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		g := op.out_grad[i]
+		op.a_grad[i] += g
+		op.b_grad[i] += g
+	}
+}
+
+tape_add_scalar :: proc(
+	a: Tensor($T, $N),
+	s: T,
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = a.data.data[i] + s
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = add_scalar_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+		},
+	)
+	return out
+}
+
+add_scalar_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		op.a_grad[i] += op.out_grad[i]
+	}
+}
+
+tape_mul :: proc(
+	a, b: Tensor($T, $N),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = a.data.data[i] * b.data.data[i]
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = mul_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			b_data = b.data.data,
+			b_grad = b.grad.data,
+		},
+	)
+	return out
+}
+
+mul_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		g := op.out_grad[i]
+		op.a_grad[i] += g * op.b_data[i]
+		op.b_grad[i] += g * op.a_data[i]
+	}
+}
+
+tape_mul_scalar :: proc(
+	a: Tensor($T, $N),
+	s: T,
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = a.data.data[i] * s
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = mul_scalar_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			scalar = s,
+		},
+	)
+	return out
+}
+
+mul_scalar_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		op.a_grad[i] += op.out_grad[i] * op.scalar
+	}
+}
+
+tape_pow :: proc(
+	a: Tensor($T, $N),
+	p: T,
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = math.pow(a.data.data[i], p)
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = pow_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			scalar = p,
+		},
+	)
+	return out
+}
+
+pow_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		op.a_grad[i] += op.out_grad[i] * op.scalar * math.pow(op.a_data[i], op.scalar - 1)
+	}
+}
+
+tape_log :: proc(
+	a: Tensor($T, $N),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = math.ln(a.data.data[i])
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = log_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+		},
+	)
+	return out
+}
+
+log_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		op.a_grad[i] += op.out_grad[i] / op.a_data[i]
+	}
+}
+
+tape_exp :: proc(
+	a: Tensor($T, $N),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = math.exp(a.data.data[i])
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = exp_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+		},
+	)
+	return out
+}
+
+exp_backward :: proc(op: ^Op($T)) {
+	// d(e^a)/da = e^a = out
+	for i in 0 ..< len(op.out_grad) {
+		op.a_grad[i] += op.out_grad[i] * op.out_data[i]
+	}
+}
+
+tape_relu :: proc(
+	a: Tensor($T, $N),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = math.max(a.data.data[i], T(0))
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = relu_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+		},
+	)
+	return out
+}
+
+relu_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		if op.a_data[i] > 0 {
+			op.a_grad[i] += op.out_grad[i]
+		}
+	}
+}
+
+tape_neg :: proc(
+	a: Tensor($T, $N),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = -a.data.data[i]
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = neg_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+		},
+	)
+	return out
+}
+
+neg_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		op.a_grad[i] -= op.out_grad[i]
+	}
+}
+
+tape_sub :: proc(
+	a, b: Tensor($T, $N),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = a.data.data[i] - b.data.data[i]
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = sub_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			b_data = b.data.data,
+			b_grad = b.grad.data,
+		},
+	)
+	return out
+}
+
+sub_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		g := op.out_grad[i]
+		op.a_grad[i] += g
+		op.b_grad[i] -= g
+	}
+}
+
+tape_sub_scalar :: proc(
+	a: Tensor($T, $N),
+	s: T,
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = a.data.data[i] - s
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = add_scalar_backward, // constant shift → same gradient
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data   = a.data.data,
+			a_grad   = a.grad.data,
+		},
+	)
+	return out
+}
+
+tape_div :: proc(
+	a, b: Tensor($T, $N),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = a.data.data[i] / b.data.data[i]
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = div_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			b_data = b.data.data,
+			b_grad = b.grad.data,
+		},
+	)
+	return out
+}
+
+div_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		g := op.out_grad[i]
+		op.a_grad[i] += g / op.b_data[i]
+		op.b_grad[i] -= g * op.a_data[i] / (op.b_data[i] * op.b_data[i])
+	}
+}
+
+tape_div_scalar :: proc(
+	a: Tensor($T, $N),
+	s: T,
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, N) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	for i in 0 ..< len(out.data.data) {
+		out.data.data[i] = a.data.data[i] / s
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = div_scalar_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			scalar = s,
+		},
+	)
+	return out
+}
+
+div_scalar_backward :: proc(op: ^Op($T)) {
+	for i in 0 ..< len(op.out_grad) {
+		op.a_grad[i] += op.out_grad[i] / op.scalar
+	}
+}
+
+// ============================================================================
+// Tensor-level ops
+// ============================================================================
+
+tape_matmul :: proc(
+	a, b: Tensor($T, 2),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> Tensor(T, 2) where intrinsics.type_is_float(T) {
+	m := a.data.shape[0]
+	k := a.data.shape[1]
+	l := b.data.shape[1]
+	if b.data.shape[0] != k {
+		panic(
+			fmt.tprintf(
+				"tape_matmul: shape mismatch: a=[%d,%d] b=[%d,%d]",
+				m,
+				k,
+				b.data.shape[0],
+				l,
+			),
+			loc,
+		)
+	}
+	out := tensor_init(T, {m, l}, allocator)
+	for i in 0 ..< m {
+		for j in 0 ..< l {
+			s: T = 0
+			for p in 0 ..< k {
+				s += a.data.data[i * k + p] * b.data.data[p * l + j]
+			}
+			out.data.data[i * l + j] = s
+		}
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = matmul_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			b_data = b.data.data,
+			b_grad = b.grad.data,
+			m = m,
+			k = k,
+			l = l,
+		},
+	)
+	return out
+}
+
+matmul_backward :: proc(op: ^Op($T)) {
+	m, k, l := op.m, op.k, op.l
+	// a.grad[i,j] += sum_p out.grad[i,p] * b[j,p]  (out.grad @ bᵀ)
+	for i in 0 ..< m {
+		for j in 0 ..< k {
+			s: T = 0
+			for p in 0 ..< l {
+				s += op.out_grad[i * l + p] * op.b_data[j * l + p]
+			}
+			op.a_grad[i * k + j] += s
+		}
+	}
+	// b.grad[i,j] += sum_p a[p,i] * out.grad[p,j]  (aᵀ @ out.grad)
+	for i in 0 ..< k {
+		for j in 0 ..< l {
+			s: T = 0
+			for p in 0 ..< m {
+				s += op.a_data[p * k + i] * op.out_grad[p * l + j]
+			}
+			op.b_grad[i * l + j] += s
+		}
+	}
+}
+
+tape_matvec :: proc(
+	a: Tensor($T, 2),
+	x: Tensor(T, 1),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> Tensor(T, 1) where intrinsics.type_is_float(T) {
+	m := a.data.shape[0]
+	k := a.data.shape[1]
+	if x.data.shape[0] != k {
+		panic(
+			fmt.tprintf("tape_matvec: shape mismatch: a=[%d,%d] x=[%d]", m, k, x.data.shape[0]),
+			loc,
+		)
+	}
+	out := tensor_init(T, {m}, allocator)
+	for i in 0 ..< m {
+		s: T = 0
+		for j in 0 ..< k {
+			s += a.data.data[i * k + j] * x.data.data[j]
+		}
+		out.data.data[i] = s
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = matvec_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			b_data = x.data.data,
+			b_grad = x.grad.data,
+			m = m,
+			k = k,
+		},
+	)
+	return out
+}
+
+matvec_backward :: proc(op: ^Op($T)) {
+	m, k := op.m, op.k
+	// a.grad[i,j] += out.grad[i] * x[j]   (outer product; SIMD: axpy over row of A)
+	for i in 0 ..< m {
+		g := op.out_grad[i]
+		for j in 0 ..< k {
+			op.a_grad[i * k + j] += g * op.b_data[j]
+		}
+	}
+	// x.grad[j] += sum_i a[i,j] * out.grad[i]  (A^T @ out.grad; SIMD: axpy over row of A)
+	for j in 0 ..< k {
+		s: T = 0
+		for i in 0 ..< m {
+			s += op.a_data[i * k + j] * op.out_grad[i]
+		}
+		op.b_grad[j] += s
+	}
+}
+
+tape_softmax :: proc(
+	a: Tensor($T, 1),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, 1) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, a.data.shape, allocator)
+	nd.softmax_into(a.data, out.data)
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = softmax_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+		},
+	)
+	return out
+}
+
+softmax_backward :: proc(op: ^Op($T)) {
+	n := len(op.out_data)
+	dot: T = 0
+	for i in 0 ..< n {
+		dot += op.out_grad[i] * op.out_data[i]
+	}
+	for i in 0 ..< n {
+		op.a_grad[i] += op.out_data[i] * (op.out_grad[i] - dot)
+	}
+}
+
+tape_cross_entropy :: proc(
+	probs: Tensor($T, 1),
+	target_id: int,
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, 1) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, {1}, allocator)
+	out.data.data[0] = -math.ln(probs.data.data[target_id])
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = cross_entropy_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = probs.data.data,
+			a_grad = probs.grad.data,
+			target_id = target_id,
+		},
+	)
+	return out
+}
+
+cross_entropy_backward :: proc(op: ^Op($T)) {
+	// dL/dprobs[target] += -out.grad[0] / probs[target]  (only target nonzero)
+	t := op.target_id
+	op.a_grad[t] += -op.out_grad[0] / op.a_data[t]
+}
+
+tape_sum :: proc(
+	a: Tensor($T, 1),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, 1) where intrinsics.type_is_float(T) {
+	out := tensor_init(T, {1}, allocator)
+	s: T = 0
+	for i in 0 ..< len(a.data.data) {
+		s += a.data.data[i]
+	}
+	out.data.data[0] = s
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = sum_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+		},
+	)
+	return out
+}
+
+sum_backward :: proc(op: ^Op($T)) {
+	g := op.out_grad[0]
+	for i in 0 ..< len(op.a_grad) {
+		op.a_grad[i] += g
+	}
+}
+
+// SGD helper
+sgd_step :: proc(t: ^Tensor($T, $N), lr: T) where intrinsics.type_is_float(T) {
+	for i in 0 ..< len(t.data.data) {
+		t.data.data[i] -= lr * t.grad.data[i]
+	}
+}
