@@ -4,6 +4,7 @@ import nd "../ndarray"
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:math"
 
 
@@ -88,6 +89,83 @@ tape_backward :: proc(tape: ^Tape($T), root: ^Tensor(T, 1), seed: T = 1, loc := 
 	root.grad.data[0] = seed
 	for i := len(tape.ops) - 1; i >= 0; i -= 1 {
 		tape.ops[i].backward(&tape.ops[i])
+	}
+}
+
+tensor_slice_1d :: proc(t: Tensor($T, 1), lo, hi: int, loc := #caller_location) -> Tensor(T, 1) {
+	log.assertf(
+		t.data.strides[0] == 1,
+		"tensor_slice_1d: only stride-1 supported (got %d)",
+		t.data.strides[0],
+		loc,
+	)
+	log.assertf(
+		0 <= lo && lo <= hi && hi <= t.data.shape[0],
+		"tensor_slice_1d: bad range [%d,%d) for size %d",
+		lo,
+		hi,
+		t.data.shape[0],
+		loc,
+	)
+
+	return Tensor(T, 1) {
+		data = nd.ArrayND(T, 1){data = t.data.data[lo:hi], shape = {hi - lo}, strides = {1}},
+		grad = nd.ArrayND(T, 1){data = t.grad.data[lo:hi], shape = {hi - lo}, strides = {1}},
+	}
+}
+
+tape_concat :: proc(
+	parts: []Tensor($T, 1),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, 1) where intrinsics.type_is_float(T) {
+	total := 0
+	for p in parts do total += p.data.shape[0]
+
+	out := tensor_init(T, {total}, allocator)
+
+	offset := 0
+	for p in parts {
+		log.assertf(
+			p.data.strides[0] == 1,
+			"tape_concat: only stride-1 parts supported (got %d)",
+			p.data.strides[0],
+		)
+		for i in 0 ..< p.data.shape[0] {
+			out.data.data[offset + i] = p.data.data[i]
+		}
+		offset += p.data.shape[0]
+	}
+
+	aux_data := make([][]T, len(parts), allocator)
+	aux_grad := make([][]T, len(parts), allocator)
+	for i in 0 ..< len(parts) {
+		aux_data[i] = parts[i].data.data
+		aux_grad[i] = parts[i].grad.data
+	}
+
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = concat_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			aux_data = aux_data,
+			aux_grad = aux_grad,
+		},
+	)
+	return out
+}
+
+concat_backward :: proc(op: ^Op($T)) {
+	offset := 0
+	for i in 0 ..< len(op.aux_grad) {
+		// For stride-1 tensors, len(aux_grad[i]) == parts[i].data.shape[0].
+		n := len(op.aux_grad[i])
+		for j in 0 ..< n {
+			op.aux_grad[i][j] += op.out_grad[offset + j]
+		}
+		offset += n
 	}
 }
 

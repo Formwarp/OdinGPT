@@ -20,25 +20,30 @@ import nd "ndarray"
 
 DATA_FILE :: "names.txt"
 TRAINING_STEPS :: 100000
-MAX_SENTENCE_LENGTH :: 24
+MAX_SENTENCE_LENGTH :: 16
 N_EMBED :: 16
 N_HEAD :: 4
-N_LAYER :: 1
+N_LAYER :: 2
+HEAD_DIM :: N_EMBED / N_HEAD
 BLOCK_SIZE :: 16
 LEARNING_RATE :: 0.1
 TEMPERATURE :: 0.5
 RMSNORM_EPS :: 1e-5
 
-State_Dict :: struct($T: typeid) {
-	wte:     autograd.Tensor(T, 2),
-	wpe:     autograd.Tensor(T, 2),
+Layer :: struct($T: typeid) {
 	attn_wq: autograd.Tensor(T, 2),
 	attn_wk: autograd.Tensor(T, 2),
 	attn_wv: autograd.Tensor(T, 2),
 	attn_wo: autograd.Tensor(T, 2),
 	mlp_fc1: autograd.Tensor(T, 2),
 	mlp_fc2: autograd.Tensor(T, 2),
+}
+
+State_Dict :: struct($T: typeid) {
+	wte:     autograd.Tensor(T, 2),
+	wpe:     autograd.Tensor(T, 2),
 	lm_head: autograd.Tensor(T, 2),
+	layers:  [N_LAYER]Layer(T),
 }
 
 KV_Cache :: struct($T: typeid) {
@@ -67,19 +72,23 @@ main :: proc() {
 	state_dict := State_Dict(f32) {
 		wte     = gen_tensor(vocab_size, N_EMBED, f32, arena_alloc),
 		wpe     = gen_tensor(BLOCK_SIZE, N_EMBED, f32, arena_alloc),
-		attn_wq = gen_tensor(N_EMBED, N_EMBED, f32, arena_alloc),
-		attn_wk = gen_tensor(N_EMBED, N_EMBED, f32, arena_alloc),
-		attn_wv = gen_tensor(N_EMBED, N_EMBED, f32, arena_alloc),
-		attn_wo = gen_tensor(N_EMBED, N_EMBED, f32, arena_alloc),
-		mlp_fc1 = gen_tensor(4 * N_EMBED, N_EMBED, f32, arena_alloc),
-		mlp_fc2 = gen_tensor(N_EMBED, 4 * N_EMBED, f32, arena_alloc),
 		lm_head = gen_tensor(vocab_size, N_EMBED, f32, arena_alloc),
+	}
+	for li in 0 ..< N_LAYER {
+		state_dict.layers[li] = Layer(f32) {
+			attn_wq = gen_tensor(N_EMBED, N_EMBED, f32, arena_alloc),
+			attn_wk = gen_tensor(N_EMBED, N_EMBED, f32, arena_alloc),
+			attn_wv = gen_tensor(N_EMBED, N_EMBED, f32, arena_alloc),
+			attn_wo = gen_tensor(N_EMBED, N_EMBED, f32, arena_alloc),
+			mlp_fc1 = gen_tensor(4 * N_EMBED, N_EMBED, f32, arena_alloc),
+			mlp_fc2 = gen_tensor(N_EMBED, 4 * N_EMBED, f32, arena_alloc),
+		}
 	}
 
 	train(docs, uchars, BOS, &state_dict, TRAINING_STEPS, arena_alloc)
 
 	log.infof("\n\n#### Start of Inference ####\n\n")
-	for _ in 0 ..< 50 {
+	for _ in 0 ..< 20 {
 		sample := generate(
 			uchars,
 			BOS,
@@ -98,51 +107,99 @@ kv_cache_init :: proc(c: ^KV_Cache($T), allocator := context.allocator) {
 	c.values = make([dynamic]autograd.Tensor(T, 1), 0, BLOCK_SIZE, allocator)
 }
 
-kv_cache_clear :: proc(c: ^KV_Cache($T)) {
-	clear(&c.keys); clear(&c.values)
-}
-
 gpt_forward :: proc(
 	token_id, pos_id: int,
-	cache: ^KV_Cache($T),
+	caches: ^[N_LAYER]KV_Cache($T),
 	sd: ^State_Dict(T),
 	tape: ^autograd.Tape(T),
 	allocator := context.allocator,
 ) -> autograd.Tensor(T, 1) where intrinsics.type_is_float(T) {
-	// Token + position embedding, then rmsnorm.
 	tok := autograd.tensor_slice_outer(sd.wte, {token_id})
 	pos := autograd.tensor_slice_outer(sd.wpe, {pos_id})
 	x := autograd.tape_add(tok, pos, tape, allocator)
 	x = autograd.tape_rmsnorm(x, T(RMSNORM_EPS), tape, allocator)
 
-	// attention block
-	x_res := x
-	x = autograd.tape_rmsnorm(x, T(RMSNORM_EPS), tape, allocator)
-	q := autograd.tape_matvec(sd.attn_wq, x, tape, allocator)
-	k := autograd.tape_matvec(sd.attn_wk, x, tape, allocator)
-	v := autograd.tape_matvec(sd.attn_wv, x, tape, allocator)
-	append(&cache.keys, k)
-	append(&cache.values, v)
+	inv_sqrt_head_dim := T(1) / math.sqrt(T(HEAD_DIM))
 
-	inv_sqrt_d := T(1) / math.sqrt(T(N_EMBED))
-	q_scaled := autograd.tape_mul_scalar(q, inv_sqrt_d, tape, allocator)
+	for li in 0 ..< N_LAYER {
+		layer := &sd.layers[li]
+		cache := &caches[li]
 
-	attn_logits := autograd.tape_attn_scores(q_scaled, cache.keys[:], tape, allocator)
-	attn_weights := autograd.tape_softmax(attn_logits, tape, allocator)
-	x_attn := autograd.tape_attn_combine(attn_weights, cache.values[:], tape, allocator)
-	x_attn = autograd.tape_matvec(sd.attn_wo, x_attn, tape, allocator)
-	x = autograd.tape_add(x_attn, x_res, tape, allocator)
+		// multi-head att.
+		x_res := x
+		x = autograd.tape_rmsnorm(x, T(RMSNORM_EPS), tape, allocator)
 
-	// mlp block
-	x_res = x
-	x = autograd.tape_rmsnorm(x, T(RMSNORM_EPS), tape, allocator)
-	x = autograd.tape_matvec(sd.mlp_fc1, x, tape, allocator)
-	x = autograd.tape_relu(x, tape, allocator)
-	x = autograd.tape_matvec(sd.mlp_fc2, x, tape, allocator)
-	x = autograd.tape_add(x, x_res, tape, allocator)
+		q := autograd.tape_matvec(layer.attn_wq, x, tape, allocator)
+		k := autograd.tape_matvec(layer.attn_wk, x, tape, allocator)
+		v := autograd.tape_matvec(layer.attn_wv, x, tape, allocator)
+		append(&cache.keys, k)
+		append(&cache.values, v)
 
-	// output proj.
+		head_outs: [N_HEAD]autograd.Tensor(T, 1)
+		n_ctx := len(cache.keys)
+
+		for h in 0 ..< N_HEAD {
+			hs := h * HEAD_DIM
+
+			q_h := autograd.tensor_slice_1d(q, hs, hs + HEAD_DIM)
+			q_h_scaled := autograd.tape_mul_scalar(q_h, inv_sqrt_head_dim, tape, allocator)
+
+			k_h_buf: [BLOCK_SIZE]autograd.Tensor(T, 1)
+			v_h_buf: [BLOCK_SIZE]autograd.Tensor(T, 1)
+			for t in 0 ..< n_ctx {
+				k_h_buf[t] = autograd.tensor_slice_1d(cache.keys[t], hs, hs + HEAD_DIM)
+				v_h_buf[t] = autograd.tensor_slice_1d(cache.values[t], hs, hs + HEAD_DIM)
+			}
+			k_h_list := k_h_buf[:n_ctx]
+			v_h_list := v_h_buf[:n_ctx]
+
+			attn_logits := autograd.tape_attn_scores(q_h_scaled, k_h_list, tape, allocator)
+			attn_weights := autograd.tape_softmax(attn_logits, tape, allocator)
+			head_outs[h] = autograd.tape_attn_combine(attn_weights, v_h_list, tape, allocator)
+		}
+
+		x_attn := autograd.tape_concat(head_outs[:], tape, allocator)
+		x_attn = autograd.tape_matvec(layer.attn_wo, x_attn, tape, allocator)
+		x = autograd.tape_add(x_attn, x_res, tape, allocator)
+
+		// mlp
+		x_res = x
+		x = autograd.tape_rmsnorm(x, T(RMSNORM_EPS), tape, allocator)
+		x = autograd.tape_matvec(layer.mlp_fc1, x, tape, allocator)
+		x = autograd.tape_relu(x, tape, allocator)
+		x = autograd.tape_matvec(layer.mlp_fc2, x, tape, allocator)
+		x = autograd.tape_add(x, x_res, tape, allocator)
+	}
+
 	return autograd.tape_matvec(sd.lm_head, x, tape, allocator)
+}
+
+zero_all_grads :: proc(sd: ^State_Dict($T)) {
+	autograd.tensor_zero_grad(&sd.wte)
+	autograd.tensor_zero_grad(&sd.wpe)
+	autograd.tensor_zero_grad(&sd.lm_head)
+	for li in 0 ..< N_LAYER {
+		autograd.tensor_zero_grad(&sd.layers[li].attn_wq)
+		autograd.tensor_zero_grad(&sd.layers[li].attn_wk)
+		autograd.tensor_zero_grad(&sd.layers[li].attn_wv)
+		autograd.tensor_zero_grad(&sd.layers[li].attn_wo)
+		autograd.tensor_zero_grad(&sd.layers[li].mlp_fc1)
+		autograd.tensor_zero_grad(&sd.layers[li].mlp_fc2)
+	}
+}
+
+sgd_step_all :: proc(sd: ^State_Dict($T), lr: T) {
+	autograd.sgd_step(&sd.wte, lr)
+	autograd.sgd_step(&sd.wpe, lr)
+	autograd.sgd_step(&sd.lm_head, lr)
+	for li in 0 ..< N_LAYER {
+		autograd.sgd_step(&sd.layers[li].attn_wq, lr)
+		autograd.sgd_step(&sd.layers[li].attn_wk, lr)
+		autograd.sgd_step(&sd.layers[li].attn_wv, lr)
+		autograd.sgd_step(&sd.layers[li].attn_wo, lr)
+		autograd.sgd_step(&sd.layers[li].mlp_fc1, lr)
+		autograd.sgd_step(&sd.layers[li].mlp_fc2, lr)
+	}
 }
 
 train :: proc(
@@ -160,52 +217,35 @@ train :: proc(
 	for step in 0 ..< n_steps {
 		free_all(context.temp_allocator)
 		autograd.tape_clear(&tape)
-
-		autograd.tensor_zero_grad(&sd.wte)
-		autograd.tensor_zero_grad(&sd.wpe)
-		autograd.tensor_zero_grad(&sd.attn_wq)
-		autograd.tensor_zero_grad(&sd.attn_wk)
-		autograd.tensor_zero_grad(&sd.attn_wv)
-		autograd.tensor_zero_grad(&sd.attn_wo)
-		autograd.tensor_zero_grad(&sd.mlp_fc1)
-		autograd.tensor_zero_grad(&sd.mlp_fc2)
-		autograd.tensor_zero_grad(&sd.lm_head)
+		zero_all_grads(sd)
 
 		tokens := tokenize(docs[step % len(docs)], uchars, BOS, context.temp_allocator)
-		n := min(BLOCK_SIZE, len(tokens) - 1) // <-- clip to block size
+		n := min(BLOCK_SIZE, len(tokens) - 1)
 		inv_n := T(1) / T(n)
 
-		cache: KV_Cache(T)
-		kv_cache_init(&cache, context.temp_allocator)
+		caches: [N_LAYER]KV_Cache(T)
+		for li in 0 ..< N_LAYER {
+			kv_cache_init(&caches[li], context.temp_allocator)
+		}
 
 		loss_total := autograd.tensor_init(T, {1}, context.temp_allocator)
 		loss_total.data.data[0] = 0
 
-		// single forward pass
 		for pos in 0 ..< n {
 			token_id := tokens[pos]
 			target_id := tokens[pos + 1]
 
-			logits := gpt_forward(token_id, pos, &cache, sd, &tape, context.temp_allocator)
+			logits := gpt_forward(token_id, pos, &caches, sd, &tape, context.temp_allocator)
 			probs := autograd.tape_softmax(logits, &tape, context.temp_allocator)
 			loss_t := autograd.tape_cross_entropy(probs, target_id, &tape, context.temp_allocator)
 			loss_total = autograd.tape_add(loss_total, loss_t, &tape, context.temp_allocator)
 		}
 
-		// single backward pass
 		autograd.tape_backward(&tape, &loss_total, inv_n)
 		loss_avg := loss_total.data.data[0] * inv_n
 
 		lr_t := T(LEARNING_RATE) * (1 - T(step) / T(n_steps))
-		autograd.sgd_step(&sd.wte, lr_t)
-		autograd.sgd_step(&sd.wpe, lr_t)
-		autograd.sgd_step(&sd.attn_wq, lr_t)
-		autograd.sgd_step(&sd.attn_wk, lr_t)
-		autograd.sgd_step(&sd.attn_wv, lr_t)
-		autograd.sgd_step(&sd.attn_wo, lr_t)
-		autograd.sgd_step(&sd.mlp_fc1, lr_t)
-		autograd.sgd_step(&sd.mlp_fc2, lr_t)
-		autograd.sgd_step(&sd.lm_head, lr_t)
+		sgd_step_all(sd, lr_t)
 
 		if step % 100 == 0 {
 			log.infof("step: %v / %v | loss %.4f", step, n_steps, loss_avg)
@@ -229,14 +269,16 @@ generate :: proc(
 	tape: autograd.Tape(T)
 	autograd.tape_init(&tape, context.temp_allocator)
 
-	cache: KV_Cache(T)
-	kv_cache_init(&cache, context.temp_allocator)
+	caches: [N_LAYER]KV_Cache(T)
+	for li in 0 ..< N_LAYER {
+		kv_cache_init(&caches[li], context.temp_allocator)
+	}
 
 	token_id := BOS
 	sample: [MAX_SENTENCE_LENGTH]u8
 
 	for pos in 0 ..< max_len {
-		logits := gpt_forward(token_id, pos, &cache, sd, &tape, context.temp_allocator)
+		logits := gpt_forward(token_id, pos, &caches, sd, &tape, context.temp_allocator)
 
 		if temperature != T(1) {
 			for j in 0 ..< vocab_size {
@@ -253,7 +295,6 @@ generate :: proc(
 	}
 	return strings.clone(string(sample[:max_len]), allocator)
 }
-
 tokenize :: proc(doc: string, uchars: []u8, BOS: int, allocator := context.allocator) -> []int {
 	tokens := make([]int, len(doc) + 2, allocator)
 	tokens[0] = BOS
@@ -292,7 +333,7 @@ parse_data_file :: proc(
 	data, err := os.read_entire_file(filepath, allocator)
 	if err != nil do return nil, nil, false
 
-	raw := strings.split(string(data), sep, context.allocator)
+	raw := strings.split(string(data), sep, allocator)
 	defer delete(raw, allocator)
 
 	docs_buf := make([]string, len(raw), allocator)
@@ -347,17 +388,14 @@ rand_gauss_f16 :: proc(mean, stddev: f16) -> f16 {
 	assert(stddev >= 0)
 	return f16(f32(mean) + f32(rand.norm_float64()) * f32(stddev))
 }
-
 rand_gauss_f32 :: proc(mean, stddev: f32) -> f32 {
 	assert(stddev >= 0)
 	return mean + f32(rand.norm_float64()) * stddev
 }
-
 rand_gauss_f64 :: proc(mean, stddev: f64) -> f64 {
 	assert(stddev >= 0)
 	return mean + rand.norm_float64() * stddev
 }
-
 rand_gauss :: proc {
 	rand_gauss_f16,
 	rand_gauss_f32,
