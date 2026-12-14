@@ -679,15 +679,56 @@ tape_matvec :: proc(
 
 matvec_backward :: proc(op: ^Op($T)) {
 	m, k := op.m, op.k
-	// a.grad[i,j] += out.grad[i] * x[j]   (outer product; SIMD: axpy over row of A)
+
+	assert(len(op.a_data) == m * k, "matvec_backward: a_data size mismatch")
+	assert(len(op.a_grad) == m * k, "matvec_backward: a_grad size mismatch")
+	assert(len(op.b_data) == k, "matvec_backward: b_data size mismatch")
+	assert(len(op.b_grad) == k, "matvec_backward: b_grad size mismatch")
+	assert(len(op.out_grad) == m, "matvec_backward: out_grad size mismatch")
+
+	when ODIN_ARCH == .arm64 {
+		LANES :: 4 // NEON: 4 × f32 per register
+	} else {
+		LANES :: 8 // AVX2: 8 × f32 per register
+	}
+
+	n_full := k / LANES
+
 	for i in 0 ..< m {
 		g := op.out_grad[i]
-		for j in 0 ..< k {
-			op.a_grad[i * k + j] += g * op.b_data[j]
+		g_vec: #simd[LANES]T = g
+		a_row := i * k
+
+		for c in 0 ..< n_full {
+			j := c * LANES
+			x_ptr: ^#simd[LANES]T = (^#simd[LANES]T)(&op.b_data[j])
+			ag_ptr: ^#simd[LANES]T = (^#simd[LANES]T)(&op.a_grad[a_row + j])
+			x_vec := intrinsics.unaligned_load(x_ptr)
+			ag_vec := intrinsics.unaligned_load(ag_ptr)
+			intrinsics.unaligned_store(ag_ptr, ag_vec + x_vec * g_vec)
+		}
+		for j in n_full * LANES ..< k {
+			op.a_grad[a_row + j] += g * op.b_data[j]
 		}
 	}
-	// x.grad[j] += sum_i a[i,j] * out.grad[i]  (A^T @ out.grad; SIMD: axpy over row of A)
-	for j in 0 ..< k {
+
+	for c in 0 ..< n_full {
+		j := c * LANES
+		acc: #simd[LANES]T = T(0)
+
+		for i in 0 ..< m {
+			g := op.out_grad[i]
+			g_vec: #simd[LANES]T = g
+			a_ptr: ^#simd[LANES]T = (^#simd[LANES]T)(&op.a_data[i * k + j])
+			a_vec := intrinsics.unaligned_load(a_ptr)
+			acc += a_vec * g_vec
+		}
+
+		bg_ptr: ^#simd[LANES]T = (^#simd[LANES]T)(&op.b_grad[j])
+		bg_vec := intrinsics.unaligned_load(bg_ptr)
+		intrinsics.unaligned_store(bg_ptr, bg_vec + acc)
+	}
+	for j in n_full * LANES ..< k {
 		s: T = 0
 		for i in 0 ..< m {
 			s += op.a_data[i * k + j] * op.out_grad[i]
@@ -695,6 +736,7 @@ matvec_backward :: proc(op: ^Op($T)) {
 		op.b_grad[j] += s
 	}
 }
+
 
 tape_softmax :: proc(
 	a: Tensor($T, 1),
