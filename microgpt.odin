@@ -88,6 +88,7 @@ main :: proc() {
 	arena_alloc := vmem.arena_allocator(&arena)
 	defer vmem.arena_free_all(&arena)
 
+	rand.reset(1)
 	// spall_ctx = spall.context_create("trace_test.spall")
 	// defer spall.context_destroy(&spall_ctx)
 	//
