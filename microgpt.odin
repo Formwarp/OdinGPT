@@ -14,12 +14,16 @@ import "core:math/rand"
 import "core:mem"
 import vmem "core:mem/virtual"
 import "core:os"
+import "core:prof/spall"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import nd "ndarray"
 
+PROF :: #config(PROF, false)
+
 DATA_FILE :: "names.txt"
-TRAINING_STEPS :: 100000
+TRAINING_STEPS :: 10000
 MAX_SENTENCE_LENGTH :: 16
 N_EMBED :: 16
 N_HEAD :: 4
@@ -72,6 +76,10 @@ Adam_State :: struct($T: typeid) {
 	layers:  [N_LAYER]Adam_Layer(T),
 }
 
+// spall_ctx: spall.Context
+// @(thread_local)
+// spall_buffer: spall.Buffer
+
 main :: proc() {
 	defer free_all(context.temp_allocator)
 	arena: vmem.Arena
@@ -79,6 +87,18 @@ main :: proc() {
 	ensure(arena_err == nil)
 	arena_alloc := vmem.arena_allocator(&arena)
 	defer vmem.arena_free_all(&arena)
+
+	// spall_ctx = spall.context_create("trace_test.spall")
+	// defer spall.context_destroy(&spall_ctx)
+	//
+	// buffer_backing := make([]u8, spall.BUFFER_DEFAULT_SIZE, context.allocator)
+	//
+	// defer delete(buffer_backing, context.allocator)
+	//
+	// spall_buffer = spall.buffer_create(buffer_backing, u32(sync.current_thread_id()))
+	// defer spall.buffer_destroy(&spall_ctx, &spall_buffer)
+	//
+	// spall.SCOPED_EVENT(&spall_ctx, &spall_buffer, #procedure)
 
 	context.logger = log.create_console_logger(opt = {.Level}, allocator = context.allocator)
 	context.assertion_failure_proc = clean_assertion_failure_proc
@@ -121,6 +141,22 @@ main :: proc() {
 		fmt.printf("%v\n", sample)
 	}
 }
+
+// @(instrumentation_enter)
+// spall_enter :: proc "contextless" (
+// 	proc_address, call_site_return_address: rawptr,
+// 	loc: runtime.Source_Code_Location,
+// ) {
+// 	spall._buffer_begin(&spall_ctx, &spall_buffer, "", "", loc)
+// }
+//
+// @(instrumentation_exit)
+// spall_exit :: proc "contextless" (
+// 	proc_address, call_site_return_address: rawptr,
+// 	loc: runtime.Source_Code_Location,
+// ) {
+// 	spall._buffer_end(&spall_ctx, &spall_buffer)
+// }
 
 kv_cache_init :: proc(c: ^KV_Cache($T), allocator := context.allocator) {
 	c.keys = make([dynamic]autograd.Tensor(T, 1), 0, BLOCK_SIZE, allocator)

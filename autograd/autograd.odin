@@ -99,14 +99,16 @@ tensor_slice_1d :: proc(t: Tensor($T, 1), lo, hi: int, loc := #caller_location) 
 		t.data.strides[0],
 		loc,
 	)
-	log.assertf(
-		0 <= lo && lo <= hi && hi <= t.data.shape[0],
-		"tensor_slice_1d: bad range [%d,%d) for size %d",
-		lo,
-		hi,
-		t.data.shape[0],
-		loc,
-	)
+	when !ODIN_NO_BOUNDS_CHECK {
+		log.assertf(
+			0 <= lo && lo <= hi && hi <= t.data.shape[0],
+			"tensor_slice_1d: bad range [%d,%d) for size %d",
+			lo,
+			hi,
+			t.data.shape[0],
+			loc,
+		)
+	}
 
 	return Tensor(T, 1) {
 		data = nd.ArrayND(T, 1){data = t.data.data[lo:hi], shape = {hi - lo}, strides = {1}},

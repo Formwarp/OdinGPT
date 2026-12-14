@@ -39,7 +39,9 @@ destroy :: proc(a: ^ArrayND($T, $N), allocator := context.allocator) {
 
 
 at :: proc(a: ArrayND($T, $N), indices: [N]int, loc := #caller_location) -> T {
-	bounds_check(a, indices, "at", loc)
+	when !ODIN_NO_BOUNDS_CHECK {
+		bounds_check(a, indices, "at", loc)
+	}
 	idx := 0
 	for i in 0 ..< N do idx += indices[i] * a.strides[i]
 	return a.data[idx]
@@ -105,7 +107,9 @@ slice_outer :: proc(
 }
 
 set :: proc(a: ^ArrayND($T, $N), indices: [N]int, value: T, loc := #caller_location) {
-	bounds_check(a^, indices, "set", loc)
+	when !ODIN_NO_BOUNDS_CHECK {
+		bounds_check(a^, indices, "set", loc)
+	}
 	idx := 0
 	for i in 0 ..< N do idx += indices[i] * a.strides[i]
 	a.data[idx] = value
@@ -252,7 +256,9 @@ outer_accumulate_into :: proc(
 }
 
 maximum :: proc(a: ArrayND($T, $N), loc := #caller_location) -> T {
-	assert(len(a.data) > 0, "ndarray.max: empty array", loc)
+	when !ODIN_NO_BOUNDS_CHECK {
+		assert(len(a.data) > 0, "ndarray.max: empty array", loc)
+	}
 	m := a.data[0]
 	for i in 1 ..< len(a.data) {
 		if a.data[i] > m do m = a.data[i]
