@@ -57,6 +57,8 @@ Op :: struct($T: typeid) {
 	a_grad:    []T,
 	b_data:    []T, // only for binary ops
 	b_grad:    []T,
+	aux_data:  [][]T,
+	aux_grad:  [][]T,
 
 	// meaning depends on op
 	m, k, l:   int,
@@ -701,6 +703,160 @@ sum_backward :: proc(op: ^Op($T)) {
 	g := op.out_grad[0]
 	for i in 0 ..< len(op.a_grad) {
 		op.a_grad[i] += g
+	}
+}
+
+// rmsnorm:  y = s * x,  s = (mean(x^2) + eps)^(-1/2)
+//   dx = s*dy - (s^3/n)*(dy·x)*x
+tape_rmsnorm :: proc(
+	a: Tensor($T, 1),
+	eps: T,
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, 1) where intrinsics.type_is_float(T) {
+	n := a.data.shape[0]
+	out := tensor_init(T, a.data.shape, allocator)
+	ms: T = 0
+	for i in 0 ..< n {
+		v := a.data.data[i * a.data.strides[0]]
+		ms += v * v
+	}
+	ms /= T(n)
+	s := T(1) / math.sqrt(ms + eps)
+	for i in 0 ..< n {
+		out.data.data[i] = a.data.data[i * a.data.strides[0]] * s
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = rmsnorm_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = a.data.data,
+			a_grad = a.grad.data,
+			m = n,
+			scalar = s,
+		},
+	)
+	return out
+}
+
+rmsnorm_backward :: proc(op: ^Op($T)) {
+	n, s := op.m, op.scalar
+	dot: T = 0
+	for i in 0 ..< n do dot += op.out_grad[i] * op.a_data[i]
+	coeff := s * s * s / T(n) * dot
+	for i in 0 ..< n {
+		op.a_grad[i] += s * op.out_grad[i] - coeff * op.a_data[i]
+	}
+}
+
+tape_attn_scores :: proc(
+	q: Tensor($T, 1),
+	keys: []Tensor(T, 1),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, 1) where intrinsics.type_is_float(T) {
+	n_t := len(keys)
+	d := q.data.shape[0]
+	out := tensor_init(T, {n_t}, allocator)
+	for t in 0 ..< n_t {
+		s: T = 0
+		for j in 0 ..< d {
+			s +=
+				q.data.data[j * q.data.strides[0]] * keys[t].data.data[j * keys[t].data.strides[0]]
+		}
+		out.data.data[t] = s
+	}
+	aux_data := make([][]T, n_t, allocator)
+	aux_grad := make([][]T, n_t, allocator)
+	for t in 0 ..< n_t {
+		aux_data[t] = keys[t].data.data
+		aux_grad[t] = keys[t].grad.data
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = attn_scores_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = q.data.data,
+			a_grad = q.grad.data,
+			aux_data = aux_data,
+			aux_grad = aux_grad,
+			m = n_t,
+			k = d,
+		},
+	)
+	return out
+}
+
+attn_scores_backward :: proc(op: ^Op($T)) {
+	n_t, d := op.m, op.k
+	for t in 0 ..< n_t {
+		g := op.out_grad[t]
+		for j in 0 ..< d {
+			op.a_grad[j] += g * op.aux_data[t][j]
+		}
+	}
+	for t in 0 ..< n_t {
+		g := op.out_grad[t]
+		for j in 0 ..< d {
+			op.aux_grad[t][j] += g * op.a_data[j]
+		}
+	}
+}
+
+tape_attn_combine :: proc(
+	weights: Tensor($T, 1),
+	values: []Tensor(T, 1),
+	tape: ^Tape(T),
+	allocator := context.allocator,
+) -> Tensor(T, 1) where intrinsics.type_is_float(T) {
+	n_t := len(values)
+	d := values[0].data.shape[0]
+	out := tensor_init(T, {d}, allocator)
+	for t in 0 ..< n_t {
+		w := weights.data.data[t * weights.data.strides[0]]
+		for j in 0 ..< d {
+			out.data.data[j] += w * values[t].data.data[j * values[t].data.strides[0]]
+		}
+	}
+	aux_data := make([][]T, n_t, allocator)
+	aux_grad := make([][]T, n_t, allocator)
+	for t in 0 ..< n_t {
+		aux_data[t] = values[t].data.data
+		aux_grad[t] = values[t].grad.data
+	}
+	append(
+		&tape.ops,
+		Op(T) {
+			backward = attn_combine_backward,
+			out_data = out.data.data,
+			out_grad = out.grad.data,
+			a_data = weights.data.data,
+			a_grad = weights.grad.data,
+			aux_data = aux_data,
+			aux_grad = aux_grad,
+			m = n_t,
+			k = d,
+		},
+	)
+	return out
+}
+
+attn_combine_backward :: proc(op: ^Op($T)) {
+	n_t, d := op.m, op.k
+	// weights.grad[t] += out.grad · values[t]
+	for t in 0 ..< n_t {
+		g: T = 0
+		for j in 0 ..< d do g += op.out_grad[j] * op.aux_data[t][j]
+		op.a_grad[t] += g
+	}
+	// values[t].grad[j] += out.grad[j] * weights[t]
+	for t in 0 ..< n_t {
+		w := op.a_data[t]
+		for j in 0 ..< d do op.aux_grad[t][j] += op.out_grad[j] * w
 	}
 }
 

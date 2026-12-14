@@ -253,7 +253,10 @@ outer_accumulate_into :: proc(
 
 maximum :: proc(a: ArrayND($T, $N), loc := #caller_location) -> T {
 	assert(len(a.data) > 0, "ndarray.max: empty array", loc)
-	m, _ := slice.max(a.data) // slice.max returns (max, ok)
+	m := a.data[0]
+	for i in 1 ..< len(a.data) {
+		if a.data[i] > m do m = a.data[i]
+	}
 	return m
 }
 
@@ -262,7 +265,6 @@ softmax_into :: proc(
 	out: ArrayND(T, 1),
 	loc := #caller_location,
 ) where intrinsics.type_is_float(T) {
-
 	n := logits.shape[0]
 	if out.shape[0] != n {
 		panic(
@@ -274,23 +276,28 @@ softmax_into :: proc(
 			loc,
 		)
 	}
-	if n == 0 {
-		panic("ndarray.softmax: empty logits", loc)
-	}
+	if n == 0 do panic("ndarray.softmax: empty logits", loc)
 
-	m := maximum(logits)
+	ls := logits.strides[0]
+	os := out.strides[0]
+
+	m := logits.data[0]
+	for i in 1 ..< n {
+		v := logits.data[i * ls]
+		if v > m do m = v
+	}
 
 	total: T = 0
 	for i in 0 ..< n {
-		e := math.exp(logits.data[i] - m)
-		out.data[i] = e
+		e := math.exp(logits.data[i * ls] - m)
+		out.data[i * os] = e
 		total += e
 	}
-
 	for i in 0 ..< n {
-		out.data[i] /= total
+		out.data[i * os] /= total
 	}
 }
+
 
 softmax_in_place :: proc(logits: ArrayND($T, 1)) {
 	softmax_into(logits, logits)
