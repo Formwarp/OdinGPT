@@ -944,3 +944,45 @@ sgd_step :: proc(t: ^Tensor($T, $N), lr: T) where intrinsics.type_is_float(T) {
 		t.data.data[i] -= lr * t.grad.data[i]
 	}
 }
+
+// (single tensor) Adam / AdamW helpers
+Adam_Buffers :: struct($T: typeid, $N: int) {
+	m: nd.ArrayND(T, N),
+	v: nd.ArrayND(T, N),
+}
+
+adam_init :: proc(
+	$T: typeid,
+	shape: [$N]int,
+	allocator := context.allocator,
+) -> Adam_Buffers(T, N) {
+	return Adam_Buffers(T, N){m = nd.init(T, shape, allocator), v = nd.init(T, shape, allocator)}
+}
+
+adam_destroy :: proc(b: ^Adam_Buffers($T, $N), allocator := context.allocator) {
+	nd.destroy(&b.m, allocator)
+	nd.destroy(&b.v, allocator)
+	b^ = {}
+}
+
+adam_step :: proc(
+	t: ^Tensor($T, $N),
+	b: ^Adam_Buffers(T, N),
+	lr, beta1, beta2, eps: T,
+	step: int,
+) where intrinsics.type_is_float(T) {
+	bc1 := T(1) - math.pow(beta1, T(step))
+	bc2 := T(1) - math.pow(beta2, T(step))
+
+	for i in 0 ..< len(t.data.data) {
+		g := t.grad.data[i]
+
+		b.m.data[i] = beta1 * b.m.data[i] + (T(1) - beta1) * g
+		b.v.data[i] = beta2 * b.v.data[i] + (T(1) - beta2) * g * g
+
+		m_hat := b.m.data[i] / bc1
+		v_hat := b.v.data[i] / bc2
+
+		t.data.data[i] -= lr * m_hat / (math.sqrt(v_hat) + eps)
+	}
+}

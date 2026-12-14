@@ -26,9 +26,12 @@ N_HEAD :: 4
 N_LAYER :: 2
 HEAD_DIM :: N_EMBED / N_HEAD
 BLOCK_SIZE :: 16
-LEARNING_RATE :: 0.1
+LEARNING_RATE :: 0.01
 TEMPERATURE :: 0.5
 RMSNORM_EPS :: 1e-5
+BETA1 :: 0.85
+BETA2 :: 0.99
+ADAM_EPS :: 1e-8
 
 Layer :: struct($T: typeid) {
 	attn_wq: autograd.Tensor(T, 2),
@@ -51,6 +54,21 @@ KV_Cache :: struct($T: typeid) {
 	values: [dynamic]autograd.Tensor(T, 1),
 }
 
+Adam_Layer :: struct($T: typeid) {
+	attn_wq: autograd.Adam_Buffers(T, 2),
+	attn_wk: autograd.Adam_Buffers(T, 2),
+	attn_wv: autograd.Adam_Buffers(T, 2),
+	attn_wo: autograd.Adam_Buffers(T, 2),
+	mlp_fc1: autograd.Adam_Buffers(T, 2),
+	mlp_fc2: autograd.Adam_Buffers(T, 2),
+}
+
+Adam_State :: struct($T: typeid) {
+	wte:     autograd.Adam_Buffers(T, 2),
+	wpe:     autograd.Adam_Buffers(T, 2),
+	lm_head: autograd.Adam_Buffers(T, 2),
+	layers:  [N_LAYER]Adam_Layer(T),
+}
 
 main :: proc() {
 	defer free_all(context.temp_allocator)
@@ -174,6 +192,107 @@ gpt_forward :: proc(
 	return autograd.tape_matvec(sd.lm_head, x, tape, allocator)
 }
 
+
+make_adam_state :: proc(sd: ^State_Dict($T), allocator := context.allocator) -> Adam_State(T) {
+	adam: Adam_State(T)
+	adam.wte = autograd.adam_init(T, sd.wte.data.shape, allocator)
+	adam.wpe = autograd.adam_init(T, sd.wpe.data.shape, allocator)
+	adam.lm_head = autograd.adam_init(T, sd.lm_head.data.shape, allocator)
+	for li in 0 ..< N_LAYER {
+		adam.layers[li] = Adam_Layer(T) {
+			attn_wq = autograd.adam_init(T, sd.layers[li].attn_wq.data.shape, allocator),
+			attn_wk = autograd.adam_init(T, sd.layers[li].attn_wk.data.shape, allocator),
+			attn_wv = autograd.adam_init(T, sd.layers[li].attn_wv.data.shape, allocator),
+			attn_wo = autograd.adam_init(T, sd.layers[li].attn_wo.data.shape, allocator),
+			mlp_fc1 = autograd.adam_init(T, sd.layers[li].mlp_fc1.data.shape, allocator),
+			mlp_fc2 = autograd.adam_init(T, sd.layers[li].mlp_fc2.data.shape, allocator),
+		}
+	}
+	return adam
+}
+
+destroy_adam_state :: proc(a: ^Adam_State($T), allocator := context.allocator) {
+	autograd.adam_destroy(&a.wte, allocator)
+	autograd.adam_destroy(&a.wpe, allocator)
+	autograd.adam_destroy(&a.lm_head, allocator)
+	for li in 0 ..< N_LAYER {
+		autograd.adam_destroy(&a.layers[li].attn_wq, allocator)
+		autograd.adam_destroy(&a.layers[li].attn_wk, allocator)
+		autograd.adam_destroy(&a.layers[li].attn_wv, allocator)
+		autograd.adam_destroy(&a.layers[li].attn_wo, allocator)
+		autograd.adam_destroy(&a.layers[li].mlp_fc1, allocator)
+		autograd.adam_destroy(&a.layers[li].mlp_fc2, allocator)
+	}
+	a^ = {}
+}
+
+adam_step_all :: proc(
+	sd: ^State_Dict($T),
+	adam: ^Adam_State(T),
+	lr, beta1, beta2, eps: T,
+	step: int,
+) where intrinsics.type_is_float(T) {
+	autograd.adam_step(&sd.wte, &adam.wte, lr, beta1, beta2, eps, step)
+	autograd.adam_step(&sd.wpe, &adam.wpe, lr, beta1, beta2, eps, step)
+	autograd.adam_step(&sd.lm_head, &adam.lm_head, lr, beta1, beta2, eps, step)
+	for li in 0 ..< N_LAYER {
+		autograd.adam_step(
+			&sd.layers[li].attn_wq,
+			&adam.layers[li].attn_wq,
+			lr,
+			beta1,
+			beta2,
+			eps,
+			step,
+		)
+		autograd.adam_step(
+			&sd.layers[li].attn_wk,
+			&adam.layers[li].attn_wk,
+			lr,
+			beta1,
+			beta2,
+			eps,
+			step,
+		)
+		autograd.adam_step(
+			&sd.layers[li].attn_wv,
+			&adam.layers[li].attn_wv,
+			lr,
+			beta1,
+			beta2,
+			eps,
+			step,
+		)
+		autograd.adam_step(
+			&sd.layers[li].attn_wo,
+			&adam.layers[li].attn_wo,
+			lr,
+			beta1,
+			beta2,
+			eps,
+			step,
+		)
+		autograd.adam_step(
+			&sd.layers[li].mlp_fc1,
+			&adam.layers[li].mlp_fc1,
+			lr,
+			beta1,
+			beta2,
+			eps,
+			step,
+		)
+		autograd.adam_step(
+			&sd.layers[li].mlp_fc2,
+			&adam.layers[li].mlp_fc2,
+			lr,
+			beta1,
+			beta2,
+			eps,
+			step,
+		)
+	}
+}
+
 zero_all_grads :: proc(sd: ^State_Dict($T)) {
 	autograd.tensor_zero_grad(&sd.wte)
 	autograd.tensor_zero_grad(&sd.wpe)
@@ -214,6 +333,9 @@ train :: proc(
 	autograd.tape_init(&tape, allocator)
 	defer autograd.tape_destroy(&tape, allocator)
 
+	adam := make_adam_state(sd, allocator)
+	defer destroy_adam_state(&adam, allocator)
+
 	for step in 0 ..< n_steps {
 		free_all(context.temp_allocator)
 		autograd.tape_clear(&tape)
@@ -245,7 +367,7 @@ train :: proc(
 		loss_avg := loss_total.data.data[0] * inv_n
 
 		lr_t := T(LEARNING_RATE) * (1 - T(step) / T(n_steps))
-		sgd_step_all(sd, lr_t)
+		adam_step_all(sd, &adam, lr_t, T(BETA1), T(BETA2), T(ADAM_EPS), step + 1)
 
 		if step % 100 == 0 {
 			log.infof("step: %v / %v | loss %.4f", step, n_steps, loss_avg)
