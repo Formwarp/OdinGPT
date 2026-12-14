@@ -19,26 +19,28 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import si "core:sys/info"
+import "core:thread"
+import "core:time"
 import nd "ndarray"
 
 PROF :: #config(PROF, false)
 
 DATA_FILE :: "abcnews-date-text.csv"
-BATCH_SIZE :: 8
-TRAINING_STEPS :: 1_000_000
+BATCH_SIZE :: 10
+TRAINING_STEPS :: 100_000
 MAX_SENTENCE_LENGTH :: 70
-N_EMBED :: 32
-N_HEAD :: 8
+N_EMBED :: 48
+N_HEAD :: 6
 N_LAYER :: 3
 HEAD_DIM :: N_EMBED / N_HEAD
-BLOCK_SIZE :: 70
-LEARNING_RATE :: 1e-3
-TEMPERATURE :: 0.85k
+BLOCK_SIZE :: 56
+LEARNING_RATE :: 3e-3
+TEMPERATURE :: 0.7
 RMSNORM_EPS :: 1e-5
 BETA1 :: 0.9
 BETA2 :: 0.999
 ADAM_EPS :: 1e-8
-WEIGHT_DECAY :: 0.0001
+WEIGHT_DECAY :: 0.001
 
 
 Layer :: struct($T: typeid) {
@@ -78,9 +80,75 @@ Adam_State :: struct($T: typeid) {
 	layers:  [N_LAYER]Adam_Layer(T),
 }
 
-// spall_ctx: spall.Context
-// @(thread_local)
-// spall_buffer: spall.Buffer
+Layer_Grads :: struct($T: typeid) {
+	attn_wq, attn_wk, attn_wv, attn_wo: []T,
+	mlp_fc1, mlp_fc2:                   []T,
+}
+
+Grad_Buffers :: struct($T: typeid) {
+	wte:     []T,
+	wpe:     []T,
+	lm_head: []T,
+	layers:  [N_LAYER]Layer_Grads(T),
+}
+
+
+Worker :: struct {
+	id:       int,
+	// borrowed (read-only for the worker)
+	uchars:   []u8,
+	BOS:      int,
+	// per-worker state
+	sd_local: State_Dict(f32),
+	grads:    Grad_Buffers(f32),
+	tape:     autograd.Tape(f32),
+	caches:   [N_LAYER]KV_Cache(f32),
+	arena:    vmem.Arena, // per-worker temp arena
+	// inputs/outputs
+	doc:      string,
+	loss_out: f32,
+	// sync
+	start:    i32, // main: 0→1 to dispatch
+	done:     i32, // worker: 0→1 when finished
+	shutdown: i32, // main: 1 to terminate worker
+	thread:   ^thread.Thread,
+}
+
+worker_main :: proc(data: rawptr) {
+	w := cast(^Worker)data
+	context.temp_allocator = vmem.arena_allocator(&w.arena)
+
+	for {
+		// wait
+		for sync.atomic_load_explicit(&w.start, .Acquire) == 0 {
+			if sync.atomic_load_explicit(&w.shutdown, .Acquire) == 1 {
+				return
+			}
+			intrinsics.cpu_relax()
+		}
+
+		// process doc
+		free_all(context.temp_allocator)
+		grad_buffers_zero(&w.grads)
+		w.loss_out = process_doc(
+			&w.sd_local,
+			w.doc,
+			w.uchars,
+			w.BOS,
+			&w.tape,
+			&w.caches,
+			context.temp_allocator,
+		)
+
+		// wait
+		sync.atomic_store_explicit(&w.done, i32(1), .Seq_Cst) // ← changed
+		for sync.atomic_load_explicit(&w.start, .Acquire) == 1 {
+			intrinsics.cpu_relax()
+		}
+		sync.atomic_store_explicit(&w.done, i32(0), .Seq_Cst) // ← changed
+	}
+}
+
 
 main :: proc() {
 	defer free_all(context.temp_allocator)
@@ -156,16 +224,16 @@ main :: proc() {
 		}
 	}
 
-	train(docs, uchars, BOS, &state_dict, TRAINING_STEPS, arena_alloc)
+	train_parallel(docs, uchars, BOS, &state_dict, TRAINING_STEPS, arena_alloc)
 
 	log.infof("\n\n#### Start of Inference ####\n\n")
-	for _ in 0 ..< 20 {
+	for _ in 0 ..< 100 {
 		sample := generate(
 			uchars,
 			BOS,
 			&state_dict,
 			MAX_SENTENCE_LENGTH,
-			f32(0.8),
+			f32(0.7),
 			context.allocator,
 		)
 		defer delete(sample, context.allocator)
@@ -173,21 +241,6 @@ main :: proc() {
 	}
 }
 
-// @(instrumentation_enter)
-// spall_enter :: proc "contextless" (
-// 	proc_address, call_site_return_address: rawptr,
-// 	loc: runtime.Source_Code_Location,
-// ) {
-// 	spall._buffer_begin(&spall_ctx, &spall_buffer, "", "", loc)
-// }
-//
-// @(instrumentation_exit)
-// spall_exit :: proc "contextless" (
-// 	proc_address, call_site_return_address: rawptr,
-// 	loc: runtime.Source_Code_Location,
-// ) {
-// 	spall._buffer_end(&spall_ctx, &spall_buffer)
-// }
 
 kv_cache_init :: proc(c: ^KV_Cache($T), allocator := context.allocator) {
 	c.keys = make([dynamic]autograd.Tensor(T, 1), 0, BLOCK_SIZE, allocator)
@@ -396,6 +449,131 @@ sgd_step_all :: proc(sd: ^State_Dict($T), lr: T) {
 	}
 }
 
+
+grad_buffers_init :: proc(sd: ^State_Dict($T), allocator := context.allocator) -> Grad_Buffers(T) {
+	gb: Grad_Buffers(T)
+	gb.wte = make([]T, len(sd.wte.data.data), allocator)
+	gb.wpe = make([]T, len(sd.wpe.data.data), allocator)
+	gb.lm_head = make([]T, len(sd.lm_head.data.data), allocator)
+	for li in 0 ..< N_LAYER {
+		s := &sd.layers[li]
+		gb.layers[li] = Layer_Grads(T) {
+			attn_wq = make([]T, len(s.attn_wq.data.data), allocator),
+			attn_wk = make([]T, len(s.attn_wk.data.data), allocator),
+			attn_wv = make([]T, len(s.attn_wv.data.data), allocator),
+			attn_wo = make([]T, len(s.attn_wo.data.data), allocator),
+			mlp_fc1 = make([]T, len(s.mlp_fc1.data.data), allocator),
+			mlp_fc2 = make([]T, len(s.mlp_fc2.data.data), allocator),
+		}
+	}
+	return gb
+}
+
+grad_buffers_destroy :: proc(gb: ^Grad_Buffers($T), allocator := context.allocator) {
+	delete(gb.wte, allocator)
+	delete(gb.wpe, allocator)
+	delete(gb.lm_head, allocator)
+	for li in 0 ..< N_LAYER {
+		delete(gb.layers[li].attn_wq, allocator)
+		delete(gb.layers[li].attn_wk, allocator)
+		delete(gb.layers[li].attn_wv, allocator)
+		delete(gb.layers[li].attn_wo, allocator)
+		delete(gb.layers[li].mlp_fc1, allocator)
+		delete(gb.layers[li].mlp_fc2, allocator)
+	}
+	gb^ = {}
+}
+
+grad_buffers_zero :: proc(gb: ^Grad_Buffers($T)) {
+	slice.zero(gb.wte)
+	slice.zero(gb.wpe)
+	slice.zero(gb.lm_head)
+	for li in 0 ..< N_LAYER {
+		slice.zero(gb.layers[li].attn_wq)
+		slice.zero(gb.layers[li].attn_wk)
+		slice.zero(gb.layers[li].attn_wv)
+		slice.zero(gb.layers[li].attn_wo)
+		slice.zero(gb.layers[li].mlp_fc1)
+		slice.zero(gb.layers[li].mlp_fc2)
+	}
+}
+
+// sum src into dst element-wise
+grad_buffers_add :: proc(dst: ^Grad_Buffers($T), src: ^Grad_Buffers(T)) {
+	for i in 0 ..< len(dst.wte) do dst.wte[i] += src.wte[i]
+	for i in 0 ..< len(dst.wpe) do dst.wpe[i] += src.wpe[i]
+	for i in 0 ..< len(dst.lm_head) do dst.lm_head[i] += src.lm_head[i]
+	for li in 0 ..< N_LAYER {
+		for i in 0 ..< len(dst.layers[li].attn_wq) do dst.layers[li].attn_wq[i] += src.layers[li].attn_wq[i]
+		for i in 0 ..< len(dst.layers[li].attn_wk) do dst.layers[li].attn_wk[i] += src.layers[li].attn_wk[i]
+		for i in 0 ..< len(dst.layers[li].attn_wv) do dst.layers[li].attn_wv[i] += src.layers[li].attn_wv[i]
+		for i in 0 ..< len(dst.layers[li].attn_wo) do dst.layers[li].attn_wo[i] += src.layers[li].attn_wo[i]
+		for i in 0 ..< len(dst.layers[li].mlp_fc1) do dst.layers[li].mlp_fc1[i] += src.layers[li].mlp_fc1[i]
+		for i in 0 ..< len(dst.layers[li].mlp_fc2) do dst.layers[li].mlp_fc2[i] += src.layers[li].mlp_fc2[i]
+	}
+}
+
+grad_buffers_copy_into_sd :: proc(gb: ^Grad_Buffers(f32), sd: ^State_Dict(f32), scale: f32) {
+	for i in 0 ..< len(gb.wte) do sd.wte.grad.data[i] = gb.wte[i] * scale
+	for i in 0 ..< len(gb.wpe) do sd.wpe.grad.data[i] = gb.wpe[i] * scale
+	for i in 0 ..< len(gb.lm_head) do sd.lm_head.grad.data[i] = gb.lm_head[i] * scale
+	for li in 0 ..< N_LAYER {
+		for i in 0 ..< len(gb.layers[li].attn_wq) do sd.layers[li].attn_wq.grad.data[i] = gb.layers[li].attn_wq[i] * scale
+		for i in 0 ..< len(gb.layers[li].attn_wk) do sd.layers[li].attn_wk.grad.data[i] = gb.layers[li].attn_wk[i] * scale
+		for i in 0 ..< len(gb.layers[li].attn_wv) do sd.layers[li].attn_wv.grad.data[i] = gb.layers[li].attn_wv[i] * scale
+		for i in 0 ..< len(gb.layers[li].attn_wo) do sd.layers[li].attn_wo.grad.data[i] = gb.layers[li].attn_wo[i] * scale
+		for i in 0 ..< len(gb.layers[li].mlp_fc1) do sd.layers[li].mlp_fc1.grad.data[i] = gb.layers[li].mlp_fc1[i] * scale
+		for i in 0 ..< len(gb.layers[li].mlp_fc2) do sd.layers[li].mlp_fc2.grad.data[i] = gb.layers[li].mlp_fc2[i] * scale
+	}
+}
+
+make_shadow_sd :: proc(shared: ^State_Dict($T), gb: ^Grad_Buffers(T)) -> State_Dict(T) {
+	sd: State_Dict(T)
+	sd.wte = autograd.Tensor(T, 2) {
+		shared.wte.data,
+		{gb.wte, shared.wte.grad.shape, shared.wte.grad.strides},
+	}
+	sd.wpe = autograd.Tensor(T, 2) {
+		shared.wpe.data,
+		{gb.wpe, shared.wpe.grad.shape, shared.wpe.grad.strides},
+	}
+	sd.lm_head = autograd.Tensor(T, 2) {
+		shared.lm_head.data,
+		{gb.lm_head, shared.lm_head.grad.shape, shared.lm_head.grad.strides},
+	}
+	for li in 0 ..< N_LAYER {
+		s := &shared.layers[li]
+		g := &gb.layers[li]
+		sd.layers[li] = Layer(T) {
+			attn_wq = autograd.Tensor(T, 2) {
+				s.attn_wq.data,
+				{g.attn_wq, s.attn_wq.grad.shape, s.attn_wq.grad.strides},
+			},
+			attn_wk = autograd.Tensor(T, 2) {
+				s.attn_wk.data,
+				{g.attn_wk, s.attn_wk.grad.shape, s.attn_wk.grad.strides},
+			},
+			attn_wv = autograd.Tensor(T, 2) {
+				s.attn_wv.data,
+				{g.attn_wv, s.attn_wv.grad.shape, s.attn_wv.grad.strides},
+			},
+			attn_wo = autograd.Tensor(T, 2) {
+				s.attn_wo.data,
+				{g.attn_wo, s.attn_wo.grad.shape, s.attn_wo.grad.strides},
+			},
+			mlp_fc1 = autograd.Tensor(T, 2) {
+				s.mlp_fc1.data,
+				{g.mlp_fc1, s.mlp_fc1.grad.shape, s.mlp_fc1.grad.strides},
+			},
+			mlp_fc2 = autograd.Tensor(T, 2) {
+				s.mlp_fc2.data,
+				{g.mlp_fc2, s.mlp_fc2.grad.shape, s.mlp_fc2.grad.strides},
+			},
+		}
+	}
+	return sd
+}
+
 train :: proc(
 	docs: []string,
 	uchars: []u8,
@@ -448,6 +626,144 @@ train :: proc(
 			log.infof("step: %v / %v | loss %.4f", step, n_steps, loss_avg)
 		}
 	}
+}
+
+train_parallel :: proc(
+	docs: []string,
+	uchars: []u8,
+	BOS: int,
+	sd: ^State_Dict(f32),
+	n_steps: int,
+	allocator := context.allocator,
+) {
+	n_workers := min(BATCH_SIZE, len(docs))
+	assert(n_workers >= 1, "train_parallel: no documents")
+
+	workers := make([]Worker, n_workers, allocator)
+
+	defer delete(workers, allocator)
+
+	for wi in 0 ..< n_workers {
+		w := &workers[wi]
+		w.id = wi
+		w.uchars = uchars
+		w.BOS = BOS
+
+		arena_err := vmem.arena_init_growing(&w.arena)
+		ensure(arena_err == nil)
+
+		w.grads = grad_buffers_init(sd, allocator)
+		w.sd_local = make_shadow_sd(sd, &w.grads)
+		autograd.tape_init(&w.tape, allocator)
+		// Pre-size the tape — allocates happen only in tape_init and only once.
+		// 8192 ops is plenty for a 70-char doc × 3 layers × ~30 ops/pos.
+		for li in 0 ..< N_LAYER do kv_cache_init(&w.caches[li], allocator)
+
+		w.thread = thread.create_and_start_with_data(w, worker_main)
+	}
+
+	defer {
+		for wi in 0 ..< n_workers {
+			sync.atomic_store_explicit(&workers[wi].shutdown, i32(1), .Seq_Cst)
+		}
+		for wi in 0 ..< n_workers {
+			thread.join(workers[wi].thread)
+			thread.destroy(workers[wi].thread)
+			grad_buffers_destroy(&workers[wi].grads, allocator)
+			vmem.arena_free_all(&workers[wi].arena)
+		}
+	}
+
+	adam := make_adam_state(sd, allocator)
+	defer destroy_adam_state(&adam, allocator)
+
+	reduced := grad_buffers_init(sd, allocator)
+	defer grad_buffers_destroy(&reduced, allocator)
+
+	inv_batch := f32(1) / f32(n_workers)
+
+	for step in 0 ..< n_steps {
+		for wi in 0 ..< n_workers {
+			workers[wi].doc = docs[(step * n_workers + wi) % len(docs)]
+			sync.atomic_store_explicit(&workers[wi].start, i32(1), .Seq_Cst)
+		}
+
+		for wi in 0 ..< n_workers {
+			for sync.atomic_load_explicit(&workers[wi].done, .Acquire) == 0 {
+				intrinsics.cpu_relax()
+			}
+		}
+
+		grad_buffers_zero(&reduced)
+		loss_total: f32 = 0
+		for wi in 0 ..< n_workers {
+			grad_buffers_add(&reduced, &workers[wi].grads)
+			loss_total += workers[wi].loss_out
+		}
+		loss_avg := loss_total * inv_batch
+
+		grad_buffers_copy_into_sd(&reduced, sd, inv_batch)
+
+		for wi in 0 ..< n_workers {
+			sync.atomic_store_explicit(&workers[wi].start, i32(0), .Seq_Cst)
+		}
+
+		lr_t := f32(LEARNING_RATE) * (1 - f32(step) / f32(n_steps))
+		adam_step_all(
+			sd,
+			&adam,
+			lr_t,
+			f32(BETA1),
+			f32(BETA2),
+			f32(ADAM_EPS),
+			f32(WEIGHT_DECAY),
+			step + 1,
+		)
+
+		// wait for workers to be ready (they reset done -> 0)
+		for wi in 0 ..< n_workers {
+			for sync.atomic_load_explicit(&workers[wi].done, .Acquire) == 1 {
+				intrinsics.cpu_relax()
+			}
+		}
+
+		if step % 100 == 0 {
+			log.infof("step: %v / %v | loss %.4f", step, n_steps, loss_avg)
+		}
+	}
+}
+
+process_doc :: proc(
+	sd: ^State_Dict($T),
+	doc: string,
+	uchars: []u8,
+	BOS: int,
+	tape: ^autograd.Tape(T),
+	caches: ^[N_LAYER]KV_Cache(T),
+	allocator := context.allocator,
+) -> T where intrinsics.type_is_float(T) {
+	autograd.tape_clear(tape)
+	for li in 0 ..< N_LAYER {
+		kv_cache_init(&caches[li], allocator)
+	}
+
+	tokens := tokenize(doc, uchars, BOS, allocator)
+	n := min(BLOCK_SIZE, len(tokens) - 1)
+	if n == 0 do return 0
+	inv_n := T(1) / T(n)
+
+	loss_total := autograd.tensor_init(T, {1}, allocator)
+	loss_total.data.data[0] = 0
+
+	for pos in 0 ..< n {
+		logits := gpt_forward(tokens[pos], pos, caches, sd, tape, allocator)
+		probs := autograd.tape_softmax(logits, tape, allocator)
+		loss_t := autograd.tape_cross_entropy(probs, tokens[pos + 1], tape, allocator)
+		loss_total = autograd.tape_add(loss_total, loss_t, tape, allocator)
+	}
+
+	autograd.tape_backward(tape, &loss_total, inv_n)
+	return loss_total.data.data[0] * inv_n
 }
 
 generate :: proc(
