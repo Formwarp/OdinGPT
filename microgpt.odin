@@ -32,6 +32,8 @@ RMSNORM_EPS :: 1e-5
 BETA1 :: 0.85
 BETA2 :: 0.99
 ADAM_EPS :: 1e-8
+WEIGHT_DECAY :: 0.01
+
 
 Layer :: struct($T: typeid) {
 	attn_wq: autograd.Tensor(T, 2),
@@ -229,12 +231,12 @@ destroy_adam_state :: proc(a: ^Adam_State($T), allocator := context.allocator) {
 adam_step_all :: proc(
 	sd: ^State_Dict($T),
 	adam: ^Adam_State(T),
-	lr, beta1, beta2, eps: T,
+	lr, beta1, beta2, eps, wd: T,
 	step: int,
 ) where intrinsics.type_is_float(T) {
-	autograd.adam_step(&sd.wte, &adam.wte, lr, beta1, beta2, eps, step)
-	autograd.adam_step(&sd.wpe, &adam.wpe, lr, beta1, beta2, eps, step)
-	autograd.adam_step(&sd.lm_head, &adam.lm_head, lr, beta1, beta2, eps, step)
+	autograd.adam_step(&sd.wte, &adam.wte, lr, beta1, beta2, eps, wd, step)
+	autograd.adam_step(&sd.wpe, &adam.wpe, lr, beta1, beta2, eps, wd, step)
+	autograd.adam_step(&sd.lm_head, &adam.lm_head, lr, beta1, beta2, eps, wd, step)
 	for li in 0 ..< N_LAYER {
 		autograd.adam_step(
 			&sd.layers[li].attn_wq,
@@ -243,6 +245,7 @@ adam_step_all :: proc(
 			beta1,
 			beta2,
 			eps,
+			wd,
 			step,
 		)
 		autograd.adam_step(
@@ -252,6 +255,7 @@ adam_step_all :: proc(
 			beta1,
 			beta2,
 			eps,
+			wd,
 			step,
 		)
 		autograd.adam_step(
@@ -261,6 +265,7 @@ adam_step_all :: proc(
 			beta1,
 			beta2,
 			eps,
+			wd,
 			step,
 		)
 		autograd.adam_step(
@@ -270,6 +275,7 @@ adam_step_all :: proc(
 			beta1,
 			beta2,
 			eps,
+			wd,
 			step,
 		)
 		autograd.adam_step(
@@ -279,6 +285,7 @@ adam_step_all :: proc(
 			beta1,
 			beta2,
 			eps,
+			wd,
 			step,
 		)
 		autograd.adam_step(
@@ -288,6 +295,7 @@ adam_step_all :: proc(
 			beta1,
 			beta2,
 			eps,
+			wd,
 			step,
 		)
 	}
@@ -367,7 +375,7 @@ train :: proc(
 		loss_avg := loss_total.data.data[0] * inv_n
 
 		lr_t := T(LEARNING_RATE) * (1 - T(step) / T(n_steps))
-		adam_step_all(sd, &adam, lr_t, T(BETA1), T(BETA2), T(ADAM_EPS), step + 1)
+		adam_step_all(sd, &adam, lr_t, T(BETA1), T(BETA2), T(ADAM_EPS), T(WEIGHT_DECAY), step + 1)
 
 		if step % 100 == 0 {
 			log.infof("step: %v / %v | loss %.4f", step, n_steps, loss_avg)

@@ -968,7 +968,7 @@ adam_destroy :: proc(b: ^Adam_Buffers($T, $N), allocator := context.allocator) {
 adam_step :: proc(
 	t: ^Tensor($T, $N),
 	b: ^Adam_Buffers(T, N),
-	lr, beta1, beta2, eps: T,
+	lr, beta1, beta2, eps, wd: T,
 	step: int,
 ) where intrinsics.type_is_float(T) {
 	bc1 := T(1) - math.pow(beta1, T(step))
@@ -982,6 +982,8 @@ adam_step :: proc(
 
 		m_hat := b.m.data[i] / bc1
 		v_hat := b.v.data[i] / bc2
+
+		t.data.data[i] *= (T(1) - lr * wd)
 
 		t.data.data[i] -= lr * m_hat / (math.sqrt(v_hat) + eps)
 	}
