@@ -27,13 +27,13 @@ PROF :: #config(PROF, false)
 
 DATA_FILE :: "abcnews-date-text.csv"
 BATCH_SIZE :: 10
-TRAINING_STEPS :: 100_000
-MAX_SENTENCE_LENGTH :: 70
-N_EMBED :: 48
-N_HEAD :: 6
+TRAINING_STEPS :: 50_000
+N_EMBED :: 64
+N_HEAD :: 8
 N_LAYER :: 3
 HEAD_DIM :: N_EMBED / N_HEAD
-BLOCK_SIZE :: 56
+BLOCK_SIZE :: 64
+MAX_SENTENCE_LENGTH :: BLOCK_SIZE
 LEARNING_RATE :: 3e-3
 TEMPERATURE :: 0.7
 RMSNORM_EPS :: 1e-5
@@ -227,7 +227,7 @@ main :: proc() {
 	train_parallel(docs, uchars, BOS, &state_dict, TRAINING_STEPS, arena_alloc)
 
 	log.infof("\n\n#### Start of Inference ####\n\n")
-	for _ in 0 ..< 100 {
+	for _ in 0 ..< 500 {
 		sample := generate(
 			uchars,
 			BOS,
