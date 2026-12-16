@@ -26,15 +26,15 @@ import nd "ndarray"
 PROF :: #config(PROF, false)
 
 WORD_TOKENS :: true
-VOCAB_CAP :: 4096
+VOCAB_CAP :: 4096 * 2
 DATA_FILE :: "abcnews-date-text.csv"
 BATCH_SIZE :: 10
-TRAINING_STEPS :: 20_000 when WORD_TOKENS else 50_000
+TRAINING_STEPS :: 50_000 when WORD_TOKENS else 50_000
 N_EMBED :: 64 when WORD_TOKENS else 64
 N_HEAD :: 8
 N_LAYER :: 3 when WORD_TOKENS else 3
 HEAD_DIM :: N_EMBED / N_HEAD
-BLOCK_SIZE :: 16 when WORD_TOKENS else 64
+BLOCK_SIZE :: 10 when WORD_TOKENS else 64
 MAX_SENTENCE_LENGTH :: BLOCK_SIZE
 LEARNING_RATE :: 2e-3 when WORD_TOKENS else 3e-3
 TEMPERATURE :: 0.7
@@ -245,6 +245,9 @@ main :: proc() {
 			mlp_fc2 = gen_tensor(N_EMBED, 4 * N_EMBED, f32, arena_alloc),
 		}
 	}
+
+
+	log.infof("Parameter Count: %d", param_count(&state_dict))
 
 	train_parallel(docs, &vocab, BOS, &state_dict, TRAINING_STEPS, arena_alloc)
 
@@ -1045,6 +1048,16 @@ parse_data_file :: proc(
 		vocab = build_char_vocab(docs, allocator)
 	}
 	return docs, vocab, true
+}
+
+param_count :: proc(sd: ^State_Dict($T)) -> int {
+	n := len(sd.wte.data.data) + len(sd.wpe.data.data) + len(sd.lm_head.data.data)
+	for li in 0 ..< N_LAYER {
+		n += len(sd.layers[li].attn_wq.data.data) + len(sd.layers[li].attn_wk.data.data)
+		n += len(sd.layers[li].attn_wv.data.data) + len(sd.layers[li].attn_wo.data.data)
+		n += len(sd.layers[li].mlp_fc1.data.data) + len(sd.layers[li].mlp_fc2.data.data)
+	}
+	return n
 }
 
 weighted_choice :: proc(weights: []$T) -> int where intrinsics.type_is_float(T) {
