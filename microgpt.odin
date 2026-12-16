@@ -25,23 +25,32 @@ import nd "ndarray"
 
 PROF :: #config(PROF, false)
 
+WORD_TOKENS :: true
+VOCAB_CAP :: 4096
 DATA_FILE :: "abcnews-date-text.csv"
 BATCH_SIZE :: 10
-TRAINING_STEPS :: 50_000
-N_EMBED :: 64
+TRAINING_STEPS :: 20_000 when WORD_TOKENS else 50_000
+N_EMBED :: 64 when WORD_TOKENS else 64
 N_HEAD :: 8
-N_LAYER :: 3
+N_LAYER :: 3 when WORD_TOKENS else 3
 HEAD_DIM :: N_EMBED / N_HEAD
-BLOCK_SIZE :: 64
+BLOCK_SIZE :: 16 when WORD_TOKENS else 64
 MAX_SENTENCE_LENGTH :: BLOCK_SIZE
-LEARNING_RATE :: 3e-3
+LEARNING_RATE :: 2e-3 when WORD_TOKENS else 3e-3
 TEMPERATURE :: 0.7
 RMSNORM_EPS :: 1e-5
 BETA1 :: 0.9
 BETA2 :: 0.999
 ADAM_EPS :: 1e-8
 WEIGHT_DECAY :: 0.001
+NUM_GENERATED_SAMPLES :: 500
 
+Vocab :: struct {
+	tokens:     []string,
+	byte_to_id: [256]int, //used in char mode
+	word_to_id: map[string]int, //used in word mode
+	unk_id:     int,
+}
 
 Layer :: struct($T: typeid) {
 	attn_wq: autograd.Tensor(T, 2),
@@ -96,7 +105,7 @@ Grad_Buffers :: struct($T: typeid) {
 Worker :: struct {
 	id:       int,
 	// borrowed (read-only for the worker)
-	uchars:   []u8,
+	vocab:    ^Vocab,
 	BOS:      int,
 	// per-worker state
 	sd_local: State_Dict(f32),
@@ -133,7 +142,7 @@ worker_main :: proc(data: rawptr) {
 		w.loss_out = process_doc(
 			&w.sd_local,
 			w.doc,
-			w.uchars,
+			w.vocab,
 			w.BOS,
 			&w.tape,
 			&w.caches,
@@ -203,11 +212,23 @@ main :: proc() {
 		fmt.printfln("\tDriver: %v", gpu.driver)
 	}
 
-	docs, uchars, ok := parse_data_file(DATA_FILE, "\n", arena_alloc)
+	docs, vocab, ok := parse_data_file(DATA_FILE, "\n", arena_alloc)
 	log.assertf(ok, "Error parsing file: %v\n", DATA_FILE)
 
-	BOS := len(uchars)
-	vocab_size := len(uchars) + 1
+	BOS := len(vocab.tokens)
+	vocab_size := len(vocab.tokens) + 1
+
+	when WORD_TOKENS {
+		log.infof(
+			"vocab: %d tokens (cap %d), unk_id=%d",
+			len(vocab.tokens),
+			VOCAB_CAP,
+			vocab.unk_id,
+		)
+		if len(vocab.tokens) > 0 {
+			log.infof("first 10: %v", vocab.tokens[:min(10, len(vocab.tokens))])
+		}
+	}
 
 	state_dict := State_Dict(f32) {
 		wte     = gen_tensor(vocab_size, N_EMBED, f32, arena_alloc),
@@ -225,20 +246,20 @@ main :: proc() {
 		}
 	}
 
-	train_parallel(docs, uchars, BOS, &state_dict, TRAINING_STEPS, arena_alloc)
+	train_parallel(docs, &vocab, BOS, &state_dict, TRAINING_STEPS, arena_alloc)
 
 	log.infof("\n\n#### Start of Inference ####\n\n")
-	for _ in 0 ..< 500 {
+	for _ in 0 ..< NUM_GENERATED_SAMPLES {
 		sample := generate(
-			uchars,
+			&vocab,
 			BOS,
 			&state_dict,
 			MAX_SENTENCE_LENGTH,
 			f32(0.7),
 			context.allocator,
 		)
-		defer delete(sample, context.allocator)
 		fmt.printf("%v\n", sample)
+		delete(sample, context.allocator)
 	}
 }
 
@@ -576,7 +597,7 @@ make_shadow_sd :: proc(shared: ^State_Dict($T), gb: ^Grad_Buffers(T)) -> State_D
 
 train :: proc(
 	docs: []string,
-	uchars: []u8,
+	vocab: ^Vocab,
 	BOS: int,
 	sd: ^State_Dict($T),
 	n_steps: int,
@@ -594,7 +615,7 @@ train :: proc(
 		autograd.tape_clear(&tape)
 		zero_all_grads(sd)
 
-		tokens := tokenize(docs[step % len(docs)], uchars, BOS, context.temp_allocator)
+		tokens := tokenize(docs[step % len(docs)], vocab, BOS, context.temp_allocator)
 		n := min(BLOCK_SIZE, len(tokens) - 1)
 		inv_n := T(1) / T(n)
 
@@ -630,7 +651,7 @@ train :: proc(
 
 train_parallel :: proc(
 	docs: []string,
-	uchars: []u8,
+	vocab: ^Vocab,
 	BOS: int,
 	sd: ^State_Dict(f32),
 	n_steps: int,
@@ -646,7 +667,7 @@ train_parallel :: proc(
 	for wi in 0 ..< n_workers {
 		w := &workers[wi]
 		w.id = wi
-		w.uchars = uchars
+		w.vocab = vocab
 		w.BOS = BOS
 
 		arena_err := vmem.arena_init_growing(&w.arena)
@@ -735,7 +756,7 @@ train_parallel :: proc(
 process_doc :: proc(
 	sd: ^State_Dict($T),
 	doc: string,
-	uchars: []u8,
+	vocab: ^Vocab,
 	BOS: int,
 	tape: ^autograd.Tape(T),
 	caches: ^[N_LAYER]KV_Cache(T),
@@ -746,7 +767,7 @@ process_doc :: proc(
 		kv_cache_init(&caches[li], allocator)
 	}
 
-	tokens := tokenize(doc, uchars, BOS, allocator)
+	tokens := tokenize(doc, vocab, BOS, allocator)
 	n := min(BLOCK_SIZE, len(tokens) - 1)
 	if n == 0 do return 0
 	inv_n := T(1) / T(n)
@@ -766,7 +787,7 @@ process_doc :: proc(
 }
 
 generate :: proc(
-	uchars: []u8,
+	vocab: ^Vocab,
 	BOS: int,
 	sd: ^State_Dict($T),
 	max_len: int,
@@ -787,7 +808,13 @@ generate :: proc(
 	}
 
 	token_id := BOS
-	sample: [MAX_SENTENCE_LENGTH]u8
+
+	sb: strings.Builder
+	when WORD_TOKENS {
+		strings.builder_init(&sb, context.temp_allocator)
+	}
+	sample_buf: [MAX_SENTENCE_LENGTH]u8
+	n_written := 0
 
 	for pos in 0 ..< max_len {
 		logits := gpt_forward(token_id, pos, &caches, sd, &tape, context.temp_allocator)
@@ -800,23 +827,169 @@ generate :: proc(
 		nd.softmax_in_place(logits.data)
 		token_id = weighted_choice(logits.data.data)
 
-		if token_id == BOS {
-			return strings.clone(string(sample[:pos]), allocator)
+		if token_id == BOS do break
+
+		when WORD_TOKENS {
+			if pos > 0 do strings.write_byte(&sb, ' ')
+			strings.write_string(&sb, vocab.tokens[token_id])
+		} else {
+			sample_buf[n_written] = vocab.tokens[token_id][0]
+			n_written += 1
 		}
-		sample[pos] = uchars[token_id]
 	}
-	return strings.clone(string(sample[:max_len]), allocator)
+
+	when WORD_TOKENS {
+		return strings.clone(strings.to_string(sb), allocator)
+	} else {
+		return strings.clone(string(sample_buf[:n_written]), allocator)
+	}
 }
-tokenize :: proc(doc: string, uchars: []u8, BOS: int, allocator := context.allocator) -> []int {
-	tokens := make([]int, len(doc) + 2, allocator)
-	tokens[0] = BOS
-	for i in 0 ..< len(doc) {
-		idx, found := slice.linear_search(uchars, doc[i])
-		assert(found, "character not in vocab")
-		tokens[i + 1] = idx
+
+tokenize :: proc(doc: string, vocab: ^Vocab, BOS: int, allocator := context.allocator) -> []int {
+	when WORD_TOKENS {
+		//count words
+		n_words := 0
+		in_word := false
+		for i in 0 ..< len(doc) {
+			if doc[i] == ' ' {
+				in_word = false
+			} else if !in_word {
+				in_word = true
+				n_words += 1
+			}
+		}
+
+		tokens := make([]int, n_words + 2, allocator)
+		tokens[0] = BOS
+
+		pos := 1
+		start := 0
+		for i in 0 ..< len(doc) {
+			if doc[i] == ' ' {
+				if i > start {
+					id, ok := vocab.word_to_id[doc[start:i]]
+					if !ok do id = vocab.unk_id
+					tokens[pos] = id
+					pos += 1
+				}
+				start = i + 1
+			}
+		}
+		if start < len(doc) {
+			id, ok := vocab.word_to_id[doc[start:]]
+			if !ok do id = vocab.unk_id
+			tokens[pos] = id
+			pos += 1
+		}
+
+		tokens[n_words + 1] = BOS
+		return tokens
+	} else {
+		// Char mode: O(1) table lookup replaces the old linear_search.
+		tokens := make([]int, len(doc) + 2, allocator)
+		tokens[0] = BOS
+		for i in 0 ..< len(doc) {
+			idx := vocab.byte_to_id[doc[i]]
+			assert(idx >= 0, "character not in vocab")
+			tokens[i + 1] = idx
+		}
+		tokens[len(doc) + 1] = BOS
+		return tokens
 	}
-	tokens[len(doc) + 1] = BOS
-	return tokens
+}
+
+build_char_vocab :: proc(docs: []string, allocator := context.allocator) -> Vocab {
+	v: Vocab
+	v.unk_id = -1
+	for b in 0 ..< 256 do v.byte_to_id[b] = -1
+
+	seen: [256]bool
+	for doc in docs {
+		for b in doc do seen[b] = true
+	}
+	count := 0
+	for s in seen {
+		if s do count += 1
+	}
+
+	// backing buffer ensures each tok slice has stable pointer
+	backing := make([]u8, count, allocator)
+
+	v.tokens = make([]string, count, allocator)
+	i := 0
+	for s, b in seen {
+		if s {
+			backing[i] = u8(b)
+			v.tokens[i] = string(backing[i:i + 1])
+			v.byte_to_id[b] = i
+			i += 1
+		}
+	}
+	return v
+}
+
+build_word_vocab :: proc(docs: []string, max_vocab: int, allocator := context.allocator) -> Vocab {
+	v: Vocab
+
+	//count word freq
+	counts := make(map[string]int, 1024, allocator)
+	defer delete(counts)
+
+	for doc in docs {
+		start := 0
+		for i in 0 ..< len(doc) {
+			if doc[i] == ' ' {
+				if i > start {
+					w := doc[start:i]
+					counts[w] = counts[w] + 1
+				}
+				start = i + 1
+			}
+		}
+		if start < len(doc) {
+			w := doc[start:]
+			counts[w] = counts[w] + 1
+		}
+	}
+
+	// make word, count pairs static
+	Word_Count :: struct {
+		word:  string,
+		count: int,
+	}
+
+	pairs := make([dynamic]Word_Count, 0, len(counts), allocator)
+	defer delete(pairs)
+
+	for w, c in counts {
+		append(&pairs, Word_Count{w, c})
+	}
+
+	slice.sort_by(pairs[:], proc(a, b: Word_Count) -> bool {
+		if a.count != b.count do return a.count > b.count
+		return a.word < b.word
+	})
+
+	// take top n words
+	n := len(pairs)
+	if max_vocab > 0 && n + 1 > max_vocab {
+		n = max_vocab - 1
+	}
+	if n < 0 do n = 0
+
+	v.tokens = make([]string, n + 1, allocator)
+	v.word_to_id = make(map[string]int, n + 1, allocator)
+
+	for i in 0 ..< n {
+		v.tokens[i] = pairs[i].word
+		v.word_to_id[pairs[i].word] = i
+	}
+
+	v.tokens[n] = "<UNK>"
+	v.word_to_id["<UNK>"] = n
+	v.unk_id = n
+
+	return v
 }
 
 gen_tensor :: proc(
@@ -839,11 +1012,11 @@ parse_data_file :: proc(
 	allocator: mem.Allocator,
 ) -> (
 	docs: []string,
-	uchars: []u8,
+	vocab: Vocab,
 	ok: bool,
 ) {
 	data, err := os.read_entire_file(filepath, allocator)
-	if err != nil do return nil, nil, false
+	if err != nil do return nil, {}, false
 
 	raw := strings.split(string(data), sep, allocator)
 	defer delete(raw, allocator)
@@ -857,28 +1030,21 @@ parse_data_file :: proc(
 			n += 1
 		}
 	}
+	if n == 0 do return nil, {}, false
 	docs = docs_buf[:n]
 
-	// rand.reset(42)
+	rand.reset(42)
 	rand.shuffle(docs)
 
-	seen: [256]bool
-	for doc in docs {
-		for b in doc do seen[b] = true
+	when WORD_TOKENS {
+		vocab = build_word_vocab(docs, VOCAB_CAP, allocator)
+		assert(VOCAB_CAP == 0 || len(vocab.tokens) <= VOCAB_CAP)
+		assert(vocab.unk_id == len(vocab.tokens) - 1)
+		assert(vocab.tokens[vocab.unk_id] == "<UNK>")
+	} else {
+		vocab = build_char_vocab(docs, allocator)
 	}
-	count := 0
-	for v in seen {
-		if v do count += 1
-	}
-	uchars = make([]u8, count, allocator)
-	i := 0
-	for v, b in seen {
-		if v {
-			uchars[i] = u8(b)
-			i += 1
-		}
-	}
-	return docs, uchars, true
+	return docs, vocab, true
 }
 
 weighted_choice :: proc(weights: []$T) -> int where intrinsics.type_is_float(T) {

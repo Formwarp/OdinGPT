@@ -197,9 +197,6 @@ matvec :: proc(
 	return out
 }
 
-// out = W^T @ y. out: [n_in], W: [n_out, n_in], y: [n_out].
-// Structured as: out = Σ_i W[i, :] * y[i] — a sequence of row-scale-adds.
-// SIMD-friendly: inner loop is a contiguous axpy over W's row.
 matvec_t_into :: proc(
 	w: ArrayND($T, 2),
 	y: ArrayND(T, 1),
@@ -227,8 +224,6 @@ matvec_t_into :: proc(
 	}
 }
 
-// g += a ⊗ b. g: [a.shape[0], b.shape[0]].
-// SIMD-friendly: inner loop is a contiguous axpy over b (and over g's row).
 outer_accumulate_into :: proc(
 	g: ^ArrayND($T, 2),
 	a: ArrayND(T, 1),
