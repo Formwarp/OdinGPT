@@ -17,7 +17,6 @@ tensor_init :: proc($T: typeid, shape: [$N]int, allocator := context.allocator) 
 	return Tensor(T, N){data = nd.init(T, shape, allocator), grad = nd.init(T, shape, allocator)}
 }
 
-// Wrap an existing ArrayND: data is borrowed (no copy), grad is fresh.
 tensor_from_data :: proc(
 	data: nd.ArrayND($T, $N),
 	allocator := context.allocator,
@@ -717,6 +716,7 @@ matvec_backward :: proc(op: ^Op($T)) {
 	assert(len(op.b_data) == k, "matvec_backward: b_data size mismatch")
 	assert(len(op.b_grad) == k, "matvec_backward: b_grad size mismatch")
 	assert(len(op.out_grad) == m, "matvec_backward: out_grad size mismatch")
+
 
 	when ODIN_ARCH == .arm64 {
 		LANES :: 4 // NEON: 4 × f32 per register

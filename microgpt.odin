@@ -141,11 +141,12 @@ worker_main :: proc(data: rawptr) {
 		)
 
 		// wait
-		sync.atomic_store_explicit(&w.done, i32(1), .Seq_Cst) // ← changed
+		sync.atomic_store_explicit(&w.done, i32(1), .Seq_Cst)
 		for sync.atomic_load_explicit(&w.start, .Acquire) == 1 {
+			if sync.atomic_load_explicit(&w.shutdown, .Acquire) == 1 {return}
 			intrinsics.cpu_relax()
 		}
-		sync.atomic_store_explicit(&w.done, i32(0), .Seq_Cst) // ← changed
+		sync.atomic_store_explicit(&w.done, i32(0), .Seq_Cst)
 	}
 }
 
@@ -158,7 +159,7 @@ main :: proc() {
 	arena_alloc := vmem.arena_allocator(&arena)
 	defer vmem.arena_free_all(&arena)
 
-	rand.reset(1)
+	// rand.reset(1)
 	// spall_ctx = spall.context_create("trace_test.spall")
 	// defer spall.context_destroy(&spall_ctx)
 	//
@@ -498,7 +499,6 @@ grad_buffers_zero :: proc(gb: ^Grad_Buffers($T)) {
 	}
 }
 
-// sum src into dst element-wise
 grad_buffers_add :: proc(dst: ^Grad_Buffers($T), src: ^Grad_Buffers(T)) {
 	for i in 0 ..< len(dst.wte) do dst.wte[i] += src.wte[i]
 	for i in 0 ..< len(dst.wpe) do dst.wpe[i] += src.wpe[i]
@@ -655,9 +655,8 @@ train_parallel :: proc(
 		w.grads = grad_buffers_init(sd, allocator)
 		w.sd_local = make_shadow_sd(sd, &w.grads)
 		autograd.tape_init(&w.tape, allocator)
-		// Pre-size the tape — allocates happen only in tape_init and only once.
-		// 8192 ops is plenty for a 70-char doc × 3 layers × ~30 ops/pos.
-		for li in 0 ..< N_LAYER do kv_cache_init(&w.caches[li], allocator)
+
+		// for li in 0 ..< N_LAYER do kv_cache_init(&w.caches[li], allocator)
 
 		w.thread = thread.create_and_start_with_data(w, worker_main)
 	}
@@ -860,7 +859,7 @@ parse_data_file :: proc(
 	}
 	docs = docs_buf[:n]
 
-	rand.reset(42)
+	// rand.reset(42)
 	rand.shuffle(docs)
 
 	seen: [256]bool
