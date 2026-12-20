@@ -26,6 +26,7 @@ import nd "ndarray"
 PROF :: #config(PROF, false)
 
 WORD_TOKENS :: true
+SUPRESS_UNK_TOK :: true
 VOCAB_CAP :: 4096 * 2
 DATA_FILE :: "abcnews-date-text.csv"
 BATCH_SIZE :: 10
@@ -827,6 +828,11 @@ generate :: proc(
 				logits.data.data[j] /= temperature
 			}
 		}
+
+		when SUPRESS_UNK_TOK {
+			// TODO: make this type-agnostic
+			logits.data.data[vocab.unk_id] = -math.INF_F32
+		}
 		nd.softmax_in_place(logits.data)
 		token_id = weighted_choice(logits.data.data)
 
@@ -1027,7 +1033,7 @@ parse_data_file :: proc(
 	docs_buf := make([]string, len(raw), allocator)
 	n := 0
 	for line in raw {
-		trimmed := strings.trim_space(line)
+		trimmed := strings.to_lower(strings.trim_space(line), allocator)
 		if len(trimmed) > 0 {
 			docs_buf[n] = trimmed
 			n += 1
